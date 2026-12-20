@@ -1,0 +1,30 @@
+# CMake and local builds
+/build/
+/build-*/
+/cmake-build-*/
+/CMakeCache.txt
+/CMakeFiles/
+/CTestTestfile.cmake
+/Testing/
+/cmake_install.cmake
+/install_manifest.txt
+/compile_commands.json
+/CMakeUserPresets.json
+/.cmake/
+/Makefile
+/*_autogen/
+/libomark_core.a
+/omark
+/*_tests
+
+# Editor and local environment
+/.cache/
+/.idea/
+/.vscode/
+/.qtcreator/
+*.user
+*.swp
+*~
+.env
+.env.*
+!.env.example

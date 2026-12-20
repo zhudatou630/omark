@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Omark
+Comment=Read and edit Markdown files
+Comment[zh_CN]=阅读和编辑 Markdown 文件
+Comment[da]=Læs og rediger Markdown-filer
+Comment[ar]=قراءة ملفات Markdown وتحريرها
+MimeType=text/markdown;
+Exec=omark -- %f
+Icon=omark
+Terminal=false
+Categories=Utility;
+StartupWMClass=omark

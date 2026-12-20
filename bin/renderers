@@ -1,0 +1,24 @@
+#!/bin/bash
+# Optional offline renderers for this Omarchy x86_64 build. No system install.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+fetch() {
+  curl -fsSL --retry 2 --max-time 60 "$1" -o "$2"
+  echo "$3  $2" | sha256sum --check -
+}
+repo=https://github.com/1jehuang/mermaid-rs-renderer
+fetch "$repo/releases/download/v0.3.1/mmdr-x86_64-unknown-linux-gnu.tar.gz" mmdr.tar.gz \
+  e1da47b758769bff21b82a480fad640a3b893a90fc0dc321551486f8b50c7200
+fetch https://raw.githubusercontent.com/1jehuang/mermaid-rs-renderer/v0.3.1/LICENSE LICENSE.mmdr \
+  57ed7943c34463678a150769d4a4f6c95d2a190fe2c1977f74bc883492c94b86
+fetch "$(pacman -Sp --print-format '%l' jkqtplotter)" jk.pkg "$(pacman -Sp --print-format '%h' jkqtplotter)"
+bsdtar xf mmdr.tar.gz mmdr
+bsdtar xf jk.pkg usr/bin/jkqtmathtext_render 'usr/lib/libJKQTMathText6*.so.*' \
+  'usr/lib/libJKQTCommon6*.so.*' 'usr/share/doc/JKQTPlotter/*LICENSE*'
+dest="$root/build/renderers"
+mkdir -p "$dest"
+install -m755 mmdr usr/bin/jkqtmathtext_render "$dest"
+install -m644 usr/lib/*.so.* usr/share/doc/JKQTPlotter/*LICENSE* LICENSE.mmdr "$dest"

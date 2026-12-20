@@ -1,0 +1,977 @@
+#include <QClipboard>
+#include <QDesktopServices>
+#include <QDir>
+#include <QStyleHints>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+#include <QTextBlock>
+#include <QTextTable>
+#include <QtTest>
+
+#include "backend.h"
+#include "library.h"
+#include "theme.h"
+#include "translator.h"
+
+namespace {
+
+class TestPicker : public FilePicker {
+public:
+    QString folder;
+    void openFile(const QString &dir) override { folder = dir; emit openSelected(url); }
+    void chooseFolder() override { emit folderSelected(folder); }
+    void saveFile(const QString &) override { emit saveSelected(url); }
+    QUrl url;
+};
+
+bool write(const QString &path, const QByteArray &contents) {
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+int lines(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll().count('\n') : 0;
+}
+
+// The window's item with this objectName. What a Repeater, ListView or Loader
+// makes isn't a QObject child of the window, so findChild never finds it; walk
+// the items instead. Popups aren't items: find those with findChild.
+QQuickItem *item(QQuickItem *from, const QString &name) {
+    for (auto *child : from->childItems()) {
+        if (child->objectName() == name)
+            return child;
+        if (auto *found = item(child, name))
+            return found;
+    }
+    return nullptr;
+}
+
+// A hyprctl that answers with response.json beside it and counts its calls.
+QString fakeHyprctl(const QString &directory) {
+    const QString command = directory + "/hyprctl";
+    write(command, "#!/bin/bash\necho >> '" + directory.toUtf8() + "/calls'\ncat '" + directory.toUtf8()
+                       + "/response.json'\n");
+    QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return command;
+}
+
+QJsonObject readCatalog(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+}
+
+// The placeholders in a text, sorted: %1 to %99, and the count (%n, %Ln).
+QStringList placeholders(const QString &text) {
+    static const QRegularExpression placeholder("%L?(?:[1-9][0-9]?|n)");
+    QStringList found;
+    for (auto it = placeholder.globalMatch(text); it.hasNext();)
+        found << it.next().captured();
+    found.sort();
+    return found;
+}
+
+// Every text the sources hand to qsTr() or tr(), and whether a call passes it
+// a count. It walks the code a token at a time, so a string never hides a
+// comment or the other way round, C++'s adjacent literals join, and QML's
+// single quotes count. A text that isn't a literal can't be in a catalog.
+QMap<QString, bool> translatables(const QString &folder, QStringList *problems) {
+    QMap<QString, bool> found;
+    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.qml", "*.js", "*.cpp", "*.h"}, QDir::Files)) {
+        QFile file(info.filePath());
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        const QString code = QString::fromUtf8(file.readAll());
+        qsizetype i = 0;
+        auto literal = [&](QString *text) {
+            const QChar quote = code[i++];
+            for (; i < code.size() && code[i] != quote; ++i) {
+                if (code[i] == '\\' && i + 1 < code.size()) {
+                    const QChar escaped = code[++i];
+                    const int digits = escaped == 'u' ? 4 : escaped == 'x' ? 2 : 0;
+                    bool hex = false;
+                    const ushort unit = code.mid(i + 1, digits).toUShort(&hex, 16);
+                    if (digits && hex) {
+                        *text += QChar(unit);
+                        i += digits;
+                    } else {
+                        *text += escaped == 'n' ? QChar('\n') : escaped == 't' ? QChar('\t') : escaped;
+                    }
+                } else {
+                    *text += code[i];
+                }
+            }
+            ++i;
+        };
+        auto skipSpace = [&] {
+            while (i < code.size() && code[i].isSpace())
+                ++i;
+        };
+        while (i < code.size()) {
+            const QChar c = code[i];
+            if (code.mid(i, 2) == "//") {
+                i = code.indexOf('\n', i);
+                if (i < 0)
+                    break;
+            } else if (code.mid(i, 2) == "/*") {
+                i = code.indexOf("*/", i + 2);
+                if (i < 0)
+                    break;
+                i += 2;
+            } else if (c == '"' || c == '\'') {
+                QString skipped;
+                literal(&skipped);
+            } else if (c.isLetter() || c == '_') {
+                const qsizetype start = i;
+                while (i < code.size() && (code[i].isLetterOrNumber() || code[i] == '_'))
+                    ++i;
+                const QString word = code.mid(start, i - start);
+                skipSpace();
+                if ((word != "qsTr" && word != "tr") || i >= code.size() || code[i] != '(')
+                    continue;
+                ++i;
+                skipSpace();
+                if (i >= code.size() || (code[i] != '"' && code[i] != '\'')) {
+                    *problems << info.fileName() + ": not a literal: " + code.mid(start, 40);
+                    continue;
+                }
+                QString text;
+                do {
+                    literal(&text);
+                    skipSpace();
+                } while (i < code.size() && code[i] == '"');
+                // The arguments after the text, to the call's closing parenthesis.
+                int depth = 0, commas = 0;
+                while (i < code.size()) {
+                    const QChar d = code[i];
+                    if (d == '"' || d == '\'') {
+                        QString skipped;
+                        literal(&skipped);
+                        continue;
+                    }
+                    if (d == '(' || d == '[' || d == '{')
+                        ++depth;
+                    else if ((d == ')' || d == ']' || d == '}') && depth-- == 0)
+                        break;
+                    else if (d == ',' && depth == 0)
+                        ++commas;
+                    ++i;
+                }
+                found[text] = found.value(text) || commas >= 2;
+            } else {
+                ++i;
+            }
+        }
+    }
+    return found;
+}
+
+} // namespace
+
+class OmarkTests : public QObject {
+    Q_OBJECT
+
+    static void checkScrolling(QQuickWindow *window, QQuickItem *page, bool editing = false) {
+        auto y = [page] { return page->property("contentY").toReal(); };
+        auto wheel = [window](int angle, int pixels, Qt::ScrollPhase phase = Qt::NoScrollPhase) {
+            QPointF pos(300, 225);
+            const auto source = phase == Qt::NoScrollPhase ? Qt::MouseEventNotSynthesized : Qt::MouseEventSynthesizedBySystem;
+            QWheelEvent event(pos, window->mapToGlobal(pos), {0, pixels}, {0, angle}, Qt::NoButton,
+                              Qt::NoModifier, phase, false, source);
+            event.setTimestamp(QDateTime::currentMSecsSinceEpoch());
+            QCoreApplication::sendEvent(window, &event);
+        };
+        const int step = QGuiApplication::styleHints()->wheelScrollLines() * 32;
+        QElapsedTimer latency;
+        latency.start();
+        wheel(-120, -10);
+        QVERIFY(y() > 0 && y() < step);
+        qInfo() << "Wheel to first content offset (us)" << latency.nsecsElapsed() / 1000;
+        wheel(-120, -10);
+        wheel(-120, -10);
+        QTRY_COMPARE_WITH_TIMEOUT(y(), 3 * step, 1000);
+        wheel(-120, -10);
+        const auto turn = y();
+        wheel(120, 10);
+        QVERIFY(y() < turn);
+        wheel(0, 0, Qt::ScrollBegin);
+        const auto start = y();
+        wheel(-180, -15, Qt::ScrollUpdate);
+        QCOMPARE(y(), start + 15);
+        wheel(60, 5, Qt::ScrollUpdate);
+        wheel(0, 0, Qt::ScrollEnd);
+        QTest::qWait(60);
+        QCOMPARE(y(), start + 10);
+        if (editing) {
+            wheel(-120, -10);
+            QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+            QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
+            QTest::qWait(80);
+            QCOMPARE(y(), 0);
+        } else {
+            QTest::keyClick(window, Qt::Key_Home);
+        }
+        wheel(120, 10);
+        QCOMPARE(y(), 0);
+    }
+
+    QUrl opened;
+    Q_INVOKABLE void captureUrl(const QUrl &url) { opened = url; }
+
+    void checkLinks(QQuickWindow *window, QQuickItem *body, Backend &backend) {
+        auto *target = body->property("textDocument").value<QQuickTextDocument *>();
+        auto *doc = target->textDocument();
+        const auto href = [doc](const QString &text) { return doc->find(text).charFormat().anchorHref(); };
+        QCOMPARE(href("中文路径"), "https://example.org/中文路径");
+        QCOMPARE(href("，然后"), "");
+        QCOMPARE(href("localhost"), "http://localhost:4321/x?a=1&b=2#ok");
+        QCOMPARE(href("a_(b)"), "https://example.org/a_(b)");
+        QCOMPARE(href("指定链接"), "https://example.org/a，b");
+        QCOMPARE(href("www.test.org"), "http://www.test.org");
+        QVERIFY(href("https://code.test").isEmpty());
+        QVERIFY(href("https://block.test").isEmpty());
+        QVERIFY(href("禁止").isEmpty());
+        const auto second = doc->find("章节", doc->find("章节"));
+        QCOMPARE(backend.headingPosition("#%E7%AB%A0%E8%8A%82-1"), second.block().position());
+
+        QRectF rect;
+        const int at = doc->find("中文路径").selectionStart();
+        QVERIFY(QMetaObject::invokeMethod(body, "positionToRectangle", Q_RETURN_ARG(QRectF, rect), Q_ARG(int, at)));
+        const auto point = body->mapToScene(rect.center()).toPoint();
+        QTest::mouseMove(window, point);
+        QTRY_COMPARE(body->property("hoveredLink").toString(), "https://example.org/中文路径");
+        QDesktopServices::setUrlHandler("https", this, "captureUrl");
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, point);
+        QDesktopServices::unsetUrlHandler("https");
+        QCOMPARE(opened, QUrl("https://example.org/中文路径"));
+
+        const int jump = doc->find("下一节").selectionStart() + 1;
+        QVERIFY(QMetaObject::invokeMethod(body, "positionToRectangle", Q_RETURN_ARG(QRectF, rect), Q_ARG(int, jump)));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, body->mapToScene(rect.center()).toPoint());
+        QVERIFY(QMetaObject::invokeMethod(body, "positionToRectangle", Q_RETURN_ARG(QRectF, rect),
+                                        Q_ARG(int, second.block().position())));
+        const auto top = body->mapToScene(rect.center()).y();
+        QVERIFY(top > 0 && top < 100);
+        QTest::keyClick(window, Qt::Key_Home);
+    }
+
+    static void checkReadingTools(QQuickWindow *window, Backend &backend, const QTemporaryDir &dir) {
+        auto *body = item(window->contentItem(), "body");
+        auto *page = item(window->contentItem(), "page");
+        auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        QImage photo(640, 180, QImage::Format_RGB32);
+        photo.fill(Qt::cyan);
+        QVERIFY(photo.save(dir.filePath("a b.png")));
+        const auto path = dir.filePath("tools.md");
+        const QByteArray text = "---\ntitle: First\n---\n# First\n\n```python\nif True:\n    print('one')\n```\n\n"
+                                "![山](a%20b.png)\n\n![](a%20b.png)\n\nJupiter\n\n";
+        QVERIFY(write(path, text + QByteArray("正文\n\n").repeated(50) + "## Second\n\njupiter\n"));
+        backend.open(QUrl::fromLocalFile(path));
+        QTRY_COMPARE(backend.name(), "tools.md");
+        QTRY_COMPARE(backend.outline().size(), 2);
+        auto *toggle = item(window->contentItem(), "frontmatter");
+        auto *metadata = item(window->contentItem(), "metadataText");
+        QVERIFY(toggle && metadata && !metadata->isVisible());
+        const auto infoPoint = toggle->mapToScene(toggle->boundingRect().center()).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, infoPoint);
+        QTRY_VERIFY(metadata->isVisible());
+        QCOMPARE(metadata->property("text").toString(), "title: First");
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, infoPoint);
+        QTRY_VERIFY(!metadata->isVisible());
+        QCOMPARE(backend.codeBlocks().size(), 1);
+        QCOMPARE(backend.codeBlocks().first().toMap().value("language").toString(), "python");
+        QTRY_VERIFY(item(body, "copyCode"));
+        auto *copy = item(body, "copyCode");
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, copy->mapToScene(copy->boundingRect().center()).toPoint());
+        QCOMPARE(QGuiApplication::clipboard()->text(), "if True:\n    print('one')");
+
+        QCOMPARE(doc->toPlainText().count(QChar::ObjectReplacementCharacter), 2);
+        QVERIFY(!backend.preview(0).isNull());
+        const int at = doc->toPlainText().indexOf(QChar::ObjectReplacementCharacter);
+        QRectF rect;
+        QVERIFY(QMetaObject::invokeMethod(body, "positionToRectangle", Q_RETURN_ARG(QRectF, rect), Q_ARG(int, at)));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          body->mapToScene(rect.topLeft() + QPointF(20, 25)).toPoint());
+        auto *lightbox = window->findChild<QObject *>("lightbox");
+        QTRY_VERIFY(lightbox->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!lightbox->property("visible").toBool());
+
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        auto *query = item(window->contentItem(), "query");
+        QTRY_VERIFY(query->hasActiveFocus());
+        for (auto key : {Qt::Key_J, Qt::Key_U, Qt::Key_P})
+            QTest::keyClick(window, key);
+        QCOMPARE(body->property("selectedText").toString(), "Jup");
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(body->property("selectedText").toString(), "jup");
+        QTest::keyClick(window, Qt::Key_Return, Qt::ShiftModifier);
+        QCOMPARE(body->property("selectedText").toString(), "Jup");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!query->isVisible());
+        QTest::keyClick(window, Qt::Key_Home);
+        QTest::keyClick(window, Qt::Key_B, Qt::ControlModifier);
+        auto *outline = window->findChild<QObject *>("outline");
+        QTRY_VERIFY(outline->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!outline->property("visible").toBool());
+        QVERIFY(page->property("contentY").toReal() > 0);
+    }
+
+    static void checkLibrary(QQuickWindow *window, Backend &backend, Library &library,
+                             TestPicker &picker, const QTemporaryDir &dir) {
+        auto *root = window->contentItem();
+        auto *page = item(root, "page");
+        auto *body = item(root, "body");
+        auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        auto *toolbar = item(root, "toolbar");
+        auto *quick = window->findChild<QObject *>("quickOpen");
+        QVERIFY(quick && toolbar && item(root, "fileFilter"));
+        const auto first = dir.filePath("a #中文.md"), second = dir.filePath("second.md");
+        QByteArray content;
+        for (int i = 0; i < 1000; ++i) content += "段落 " + QByteArray::number(i) + " 读到这里。\n\n";
+        QVERIFY(write(first, content));
+        QVERIFY(write(second, "# Second\n"));
+        library.visit(first);
+        QTest::keyClick(window, Qt::Key_P, Qt::ControlModifier);
+        QTRY_VERIFY(item(root, "fileFilter")->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.path(), first);
+        QTest::keyClick(window, Qt::Key_D, Qt::ControlModifier);
+        QVERIFY(window->property("starred").toBool());
+        QTest::mouseMove(window, QPoint(240, 240));
+        QTest::keyClick(window, Qt::Key_F11);
+        QTRY_VERIFY(!toolbar->isVisible());
+        const auto height = page->height();
+        QTest::mouseMove(window, QPoint(210, 2));
+        QTRY_VERIFY(toolbar->isVisible());
+        QCOMPARE(page->height(), height);
+        QTest::mouseMove(window, QPoint(210, 150));
+        QTRY_VERIFY(!toolbar->isVisible());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(toolbar->isVisible());
+        QVERIFY(page->height() < height);
+
+        picker.folder = dir.path();
+        QTest::keyClick(window, Qt::Key_D, Qt::ControlModifier | Qt::ShiftModifier);
+        QCOMPARE(library.entries().first().toMap()["path"].toString(), dir.path());
+        picker.folder.clear();
+        picker.url = QUrl::fromLocalFile(second);
+        auto show = [&] {
+            QTest::keyClick(window, Qt::Key_P, Qt::ControlModifier);
+            QTRY_VERIFY(quick->property("opened").toBool());
+            QTRY_VERIFY(window->activeFocusItem() && window->activeFocusItem()->objectName() == "fileFilter");
+        };
+        QVERIFY(body->flags().testFlag(QQuickItem::ItemObservesViewport));
+        page->setProperty("contentY", 810);
+        QTest::qWait(50);
+        auto visibleText = [&] { return window->grabWindow().copy(100, 48, 480, 600); };
+        const auto beforeJump = visibleText();
+        page->setProperty("contentY", 25000);
+        QTest::qWait(50);
+        QVERIFY(visibleText() != beforeJump);
+        page->setProperty("contentY", 810);
+        QTRY_COMPARE(visibleText(), beforeJump);
+        show();
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.path(), second);
+        QVERIFY(!body->flags().testFlag(QQuickItem::ItemObservesViewport));
+        QCOMPARE(picker.folder, dir.path());
+        QTRY_VERIFY(!quick->property("visible").toBool());
+        show();
+        QInputMethodEvent query;
+        query.setCommitString("#中文");
+        QCoreApplication::sendEvent(window, &query);
+        QCOMPARE(window->activeFocusItem()->property("text").toString(), "#中文");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backend.path(), first);
+        QTRY_VERIFY(!quick->property("visible").toBool());
+        QCOMPARE(page->property("contentY").toReal(), 810.0);
+        const auto prefix = QByteArray("前面插入一段。\n\n").repeated(9);
+        QVERIFY(write(first, prefix + content));
+        QTRY_VERIFY(doc->firstBlock().text().startsWith("前面"));
+        QVERIFY(page->property("contentY").toReal() > 990);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(item(root, "editor"));
+        const int cursor = item(root, "editor")->property("cursorPosition").toInt();
+        QVERIFY(cursor > 0);
+        QVERIFY(write(first, content));
+        QTRY_COMPARE(backend.source(), QString::fromUtf8(content));
+        QTRY_VERIFY(item(root, "editor") && item(root, "editor")->hasActiveFocus());
+        QCOMPARE(item(root, "editor")->property("cursorPosition").toInt(), cursor - QString::fromUtf8(prefix).size());
+        QVERIFY(!backend.modified());
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(!window->property("editing").toBool());
+
+        QByteArray wrapped;
+        for (int i = 0; i < 250; ++i)
+            wrapped += "段落 " + QByteArray::number(i) + QByteArray("足够长需要折行的中文正文内容，").repeated(5) + "\n\n";
+        QVERIFY(write(first, wrapped));
+        QTRY_COMPARE(backend.source(), QString::fromUtf8(wrapped));
+        const auto topBlock = [&] {
+            int at = -1;
+            const double y = page->property("contentY").toReal() - body->y() + 36;
+            QMetaObject::invokeMethod(body, "positionAt", Q_RETURN_ARG(int, at), Q_ARG(double, 1.0), Q_ARG(double, y));
+            return doc->findBlock(at).blockNumber();
+        };
+        page->setProperty("contentY", 8100);
+        const int before = topBlock();
+        QVERIFY(before > 0);
+        window->resize(580, 720);
+        QTRY_VERIFY(body->width() < 580);
+        QCOMPARE(topBlock(), before);
+        QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+        QTest::qWait(50);
+        QCOMPARE(topBlock(), before);
+        QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
+        window->resize(940, 720);
+        QTRY_VERIFY(body->width() > 700);
+        QCOMPARE(topBlock(), before);
+    }
+
+    static void checkEditor(QQuickWindow *window, Backend &backend, TestPicker &picker,
+                            const QTemporaryDir &dir, const QString &path) {
+        auto *body = item(window->contentItem(), "body");
+        auto *page = item(window->contentItem(), "page");
+        auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        QVERIFY(!item(window->contentItem(), "editor"));
+        QTest::keyClick(window, Qt::Key_Home);
+        const auto pos = doc->find("First").selectionStart() + 2;
+        QRectF at;
+        QVERIFY(QMetaObject::invokeMethod(body, "positionToRectangle", Q_RETURN_ARG(QRectF, at), Q_ARG(int, pos)));
+        const auto click = body->mapToScene(at.center()).toPoint();
+        QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, click);
+        QTRY_VERIFY(item(window->contentItem(), "editor"));
+        auto *input = item(window->contentItem(), "editor");
+        QTRY_VERIFY(input->hasActiveFocus());
+        auto *source = input->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        QCOMPARE(input->property("cursorPosition").toInt(), source->toPlainText().indexOf("# First") + 4);
+        QVERIFY(!backend.modified());
+        auto *editPage = item(window->contentItem(), "editPage");
+        QVERIFY(editPage);
+        QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
+        checkScrolling(window, editPage, true);
+        QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+        QInputMethodEvent preedit("zhong", {});
+        QCoreApplication::sendEvent(window, &preedit);
+        QVERIFY(input->property("inputMethodComposing").toBool());
+        QVERIFY(!backend.modified());
+        QInputMethodEvent commit;
+        commit.setCommitString("- 中文");
+        QCoreApplication::sendEvent(window, &commit);
+        QVERIFY(backend.modified());
+        QTest::keyClick(window, Qt::Key_Return);
+        QVERIFY(source->toPlainText().endsWith("- 中文\n- "));
+        QTest::keyClick(window, Qt::Key_J);
+        QVERIFY(!doc->toPlainText().contains("中文"));
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(doc->toPlainText().contains("中文"));
+        QVERIFY(backend.modified());
+        QVERIFY(page->property("contentY").toReal() > 0);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(input->hasActiveFocus());
+        QCOMPARE(input->property("cursorPosition").toInt(), source->characterCount() - 1);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY(!source->toPlainText().endsWith("j"));
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY(source->toPlainText().endsWith("j"));
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        auto *unsaved = window->findChild<QObject *>("unsaved");
+        QTRY_VERIFY(unsaved->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!unsaved->property("visible").toBool());
+        QVERIFY(backend.modified());
+        picker.url = QUrl::fromLocalFile(dir.filePath("copy.md"));
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(backend.name(), "copy.md");
+        QVERIFY(!backend.modified());
+        QFile copy(picker.url.toLocalFile());
+        QVERIFY(copy.open(QIODevice::ReadOnly));
+        QCOMPARE(copy.readAll(), source->toPlainText().toUtf8());
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(window->property("editing").toBool());
+        QVERIFY(backend.editorText().isEmpty());
+        QTest::keyClick(window, Qt::Key_B, Qt::ControlModifier);
+        QCOMPARE(backend.editorText(), "****");
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY(!backend.modified());
+        QTest::keyClick(window, Qt::Key_A);
+        QVERIFY(!window->close());
+        QTRY_VERIFY(unsaved->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!unsaved->property("visible").toBool());
+        QCOMPARE(backend.editorText(), "a");
+        backend.open(QUrl::fromLocalFile(path));
+        QTRY_VERIFY(unsaved->property("opened").toBool());
+        auto *discard = unsaved->findChild<QObject *>("discard");
+        QVERIFY(discard && QMetaObject::invokeMethod(discard, "click"));
+        QTRY_COMPARE(backend.name(), "示例.md");
+        QTRY_VERIFY(!unsaved->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(window->property("editing").toBool());
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        auto *query = item(window->contentItem(), "query");
+        QTRY_VERIFY(query->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_H);
+        QTest::keyClick(window, Qt::Key_T);
+        auto *draft = item(window->contentItem(), "editor");
+        draft->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_A);
+        query->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(draft->property("selectedText").toString(), "ht");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY(!backend.modified());
+        QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
+        QElapsedTimer latency;
+        latency.start();
+        for (int i = 0; i < 80; ++i) {
+            QTest::keyClick(window, Qt::Key_X);
+            QCoreApplication::processEvents();
+        }
+        qInfo() << "Key dispatch + pending events (us/key)" << latency.nsecsElapsed() / 80000;
+        QVERIFY(backend.editorText().startsWith(QString(80, 'x')));
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QVERIFY(!backend.modified());
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY(backend.modified());
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY(!backend.modified());
+        QTest::keyClick(window, Qt::Key_A);
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTRY_VERIFY(unsaved->property("opened").toBool());
+        auto *save = unsaved->findChild<QObject *>("confirmSave");
+        QVERIFY(save && QMetaObject::invokeMethod(save, "click"));
+        QTRY_VERIFY(!unsaved->property("visible").toBool());
+        QVERIFY(window->property("editing").toBool());
+        QVERIFY(backend.editorText().isEmpty());
+        QTest::keyClick(window, Qt::Key_X);
+        QCOMPARE(backend.editorText(), "x");
+        picker.url = QUrl::fromLocalFile(dir.filePath("new.md"));
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_COMPARE(backend.name(), "new.md");
+        QVERIFY(!backend.modified());
+        QVERIFY(write(picker.url.toLocalFile(), "external"));
+        QTest::keyClick(window, Qt::Key_Y);
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(window->findChild<QObject *>("error")->property("opened").toBool());
+        QTRY_VERIFY(!backend.diskNotice().isEmpty());
+        QVERIFY(item(window->contentItem(), "diskNotice")->height() > 0);
+        QVERIFY(backend.modified());
+        QCOMPARE(backend.editorText(), "xy");
+    }
+
+private slots:
+    void initTestCase() { QQuickStyle::setStyle("Material"); }
+
+    void loadOnlyLocalText() {
+        QTemporaryDir dir;
+        TestPicker picker;
+        Backend backend(picker);
+        QSignalSpy errors(&backend, &Backend::failed);
+        QSignalSpy loaded(&backend, &Backend::loaded);
+        const QString path = dir.filePath("a b.md");
+        QVERIFY(write(path, "# 中文\r\n"));
+        picker.url = QUrl::fromLocalFile(path);
+        backend.choose();
+        QTRY_COMPARE(loaded.count(), 1);
+        QCOMPARE(backend.name(), "a b.md");
+        QCOMPARE(backend.source(), "# 中文\r\n");
+        backend.open(QUrl("https://example.org/a.md"));
+        QCOMPARE(errors.count(), 1);
+        for (const auto &data : {QByteArray("a\0b", 3), QByteArray("\xff"), QByteArray(2097153, 'a')}) {
+            QVERIFY(write(path, data));
+            backend.choose();
+            QTRY_VERIFY(!backend.busy());
+        }
+        backend.open(QUrl::fromLocalFile(dir.filePath("missing.md")));
+        QTRY_COMPARE(errors.count(), 5);
+        QCOMPARE(loaded.count(), 1);
+        QCOMPARE(backend.source(), "# 中文\r\n");
+    }
+
+    void followsTextSize() {
+        QTemporaryDir dir;
+        Theme theme(dir.path());
+        QCOMPARE(theme.textSize(), 12);
+        QVERIFY(write(dir.filePath("shell.toml"), "[font]\nbase-size = 15\n"));
+        QTRY_COMPARE(theme.textSize(), 15);
+    }
+
+    void themeFallsBack() {
+        QTemporaryDir dir;
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#FFD60A"));
+        QCOMPARE(theme.accentForeground(), QColor("black"));
+        QVERIFY(!theme.light());
+        QCOMPARE(theme.radius(), 0);
+    }
+
+    void themeReadsThePalette() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml", "mode = \"light\"\n"
+                                                         "theme_type = \"dark\"\n"
+                                                         "accent = \"#112233\"\n"
+                                                         "bg = #fafafa # paper\n"
+                                                         "foreground = '#202020'\n"
+                                                         "color1 = \"#aa0000\"\n"));
+
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#112233"));
+        QCOMPARE(theme.accentForeground(), QColor("white"));
+        QCOMPARE(theme.background(), QColor("#fafafa"));
+        QCOMPARE(theme.foreground(), QColor("#202020"));
+        QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
+        QVERIFY(theme.light());
+    }
+
+    void themeAsksHyprlandAgainOnlyWhenItReloads() {
+        // The fake Hyprland lives outside the theme directory, whose changes
+        // the Theme also follows.
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+
+        // Once on start, and once more when the event socket connects.
+        Theme theme(dir.path(), nullptr, command, events.fullServerName());
+        QTRY_VERIFY(events.hasPendingConnections());
+        QLocalSocket *hyprland = events.nextPendingConnection();
+        QTRY_COMPARE(lines(hypr.filePath("calls")), 2);
+        QTRY_COMPARE(theme.radius(), 4);
+
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":10}"));
+        QTest::qWait(300);
+        QCOMPARE(lines(hypr.filePath("calls")), 2);
+        // Events arrive in pieces; only a whole configreloaded line counts.
+        hyprland->write("activewindow>>kitty,~\nconfigrel");
+        hyprland->flush();
+        QTest::qWait(100);
+        QCOMPARE(lines(hypr.filePath("calls")), 2);
+        hyprland->write("oaded>>\n");
+        QTRY_COMPARE(theme.radius(), 10);
+        QCOMPARE(lines(hypr.filePath("calls")), 3);
+    }
+
+    void themeReachesHyprlandOnceItListens() {
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
+        Theme theme(dir.path(), nullptr, command, hypr.filePath("events.sock"));
+        QTRY_COMPARE(theme.radius(), 4);
+
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":8}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+        QTRY_VERIFY_WITH_TIMEOUT(events.hasPendingConnections(), 5000);
+        QTRY_COMPARE(theme.radius(), 8);
+    }
+
+    void translatorFallsBackToEnglish() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("en"));
+        QVERIFY(translator.translate("Main", "Save").isNull());
+    }
+
+    void translatorFollowsTheLanguageFile() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/language", "pt-BR\n"));
+        QVERIFY(write(dir.path() + "/pt.json", R"({"Save": "Guardar", "Open": "Abrir"})"));
+        QVERIFY(write(dir.path() + "/pt-BR.json", R"({"Save": "Salvar"})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("pt-BR"));
+        QCOMPARE(translator.translate("Main", "Save"), QString("Salvar"));
+        QCOMPARE(translator.translate("Main", "Open"), QString("Abrir"));
+        QVERIFY(translator.translate("Main", "Quit").isNull());
+    }
+
+    void translatorSeesAFirstPick() {
+        // Before the first pick there is no ~/.config/omarchy to watch.
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/da.json", R"({"Save": "Gem"})"));
+        Translator translator(dir.path() + "/omarchy/language", dir.path());
+        QVERIFY(QDir(dir.path()).mkpath("omarchy"));
+        QVERIFY(write(dir.path() + "/omarchy/language", "da\n"));
+        QTRY_COMPARE(translator.translate("Main", "Save"), QString("Gem"));
+    }
+
+    void translatorPicksPluralForms() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/language", "ru\n"));
+        QVERIFY(write(dir.path() + "/en.json", R"({"%n clips": {"one": "%n clip", "other": "%n clips"},
+                                                   "%n files": {"one": "%n file", "other": "%n files"}})"));
+        QVERIFY(write(dir.path() + "/ru.json", R"({"%n clips": {"one": "%n клип", "few": "%n клипа", "many": "%n клипов", "other": "%n клипа"}})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 21), QString("%n клип"));
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 22), QString("%n клипа"));
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 25), QString("%n клипов"));
+        // An untranslated counted string falls back to English, with English rules.
+        QCOMPARE(translator.translate("Main", "%n files", nullptr, 21), QString("%n files"));
+    }
+
+    void englishCatalogListsEveryString() {
+        // en.json is what translators work from: every text the sources
+        // translate is in it, as itself or, when counted, as its English
+        // plural forms, and nothing else is.
+        const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
+        QStringList problems;
+        const QMap<QString, bool> used = translatables(sources, &problems);
+        const QJsonObject english = readCatalog(sources + "/i18n/en.json");
+        for (auto it = used.begin(); it != used.end(); ++it) {
+            const QJsonValue value = english.value(it.key());
+            if (value.isUndefined())
+                problems << "missing from en.json: " + it.key();
+            else if (it.value() && (value.toObject().keys() != QStringList{"one", "other"}
+                                    || value.toObject().value("other").toString() != it.key()))
+                problems << "counted, so needs its one and other forms: " + it.key();
+            else if (!it.value() && value.toString() != it.key())
+                problems << "should be itself: " + it.key();
+        }
+        for (const QString &key : english.keys())
+            if (!used.contains(key))
+                problems << "in en.json but no source translates it: " + key;
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void catalogsMatchTheEnglishOne() {
+        // A catalog may lack a string (it shows in English meanwhile), but what
+        // it has translates something in en.json, with the same placeholders,
+        // and a counted string has every form its language uses.
+        const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
+        const QJsonObject english = readCatalog(folder + "/en.json");
+        QStringList problems;
+        for (const QFileInfo &file : QDir(folder).entryInfoList({"*.json"}, QDir::Files)) {
+            const QString code = file.completeBaseName();
+            const QJsonObject catalog = readCatalog(file.filePath());
+            if (catalog.isEmpty())
+                problems << code + ": not a JSON object, or empty";
+            // Some languages reach a form only at a million ("many" in French).
+            QSet<QString> categories{"other", Translator::pluralCategory(code, 1000000)};
+            for (long long n = 0; n <= 1000; ++n)
+                categories << Translator::pluralCategory(code, n);
+            for (auto it = catalog.begin(); it != catalog.end(); ++it) {
+                const QString where = code + ": " + it.key() + ": ";
+                const QJsonValue source = english.value(it.key());
+                if (source.isUndefined()) {
+                    problems << where + "not in en.json";
+                } else if (source.isString()) {
+                    if (!it.value().isString() || it.value().toString().isEmpty())
+                        problems << where + "needs a translation";
+                    else if (placeholders(it.value().toString()) != placeholders(it.key()))
+                        problems << where + "has other placeholders than the English";
+                } else {
+                    const QJsonObject forms = it.value().toObject();
+                    const QStringList wanted = placeholders(source.toObject().value("other").toString());
+                    for (const QString &category : categories)
+                        if (forms.value(category).toString().isEmpty())
+                            problems << where + "needs its " + category + " form";
+                    // A form other than "other" may say its number in words.
+                    for (auto form = forms.begin(); form != forms.end(); ++form) {
+                        const QStringList has = placeholders(form.value().toString());
+                        QStringList needed = wanted;
+                        if (form.key() != "other")
+                            needed.removeIf([&](const QString &p) { return p.endsWith('n') && !has.contains(p); });
+                        if (has != needed)
+                            problems << where + form.key() + " has other placeholders than the English";
+                    }
+                }
+            }
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void markdownReadingDetails() {
+        QTemporaryDir root;
+        QVERIFY(QDir(root.path()).mkdir("docs"));
+        QImage photo(4, 4, QImage::Format_RGB32);
+        photo.fill(Qt::red);
+        QVERIFY(photo.save(root.filePath("outside.png")));
+        QVERIFY(QFile::link(root.filePath("outside.png"), root.filePath("docs/symlink.png")));
+        const auto path = root.filePath("docs/test.md");
+        const QByteArray text = "中文**“标点”**也要正常。\n\n![外部](../outside.png) ![链接](symlink.png)\n\n"
+                                "~~~cpp\nint a = 1;\n~~~\n\n~~~cpp\n// example\n\nint b = 2;\n~~~\n\n"
+                                "~~~unknown\n![](example.png) **“标点”**\n~~~\n";
+        QVERIFY(write(path, text));
+        TestPicker picker;
+        Backend backend(picker);
+        backend.open(QUrl::fromLocalFile(path));
+        QTRY_COMPARE(backend.name(), "test.md");
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nTextEdit { readOnly: true; width: 600; textFormat: TextEdit.RichText }", QUrl());
+        QScopedPointer<QObject> view(component.create());
+        QVERIFY2(view, qPrintable(component.errorString()));
+        auto *target = view->property("textDocument").value<QQuickTextDocument *>();
+        auto *doc = target->textDocument();
+        Theme theme(root.path());
+        backend.render(target, false, Qt::gray, Qt::blue, theme.colors());
+        QCOMPARE(doc->firstBlock().text(), "中文“标点”也要正常。");
+        QVERIFY(doc->find("标点").charFormat().fontWeight() >= QFont::Bold);
+        QVERIFY(doc->toPlainText().contains("[外部] [链接]"));
+        QVERIFY(backend.preview(0).isNull());
+        QCOMPARE(backend.codeBlocks().size(), 3);
+        QCOMPARE(doc->find("int").charFormat().foreground().color(), theme.colors().value("magenta").value<QColor>());
+        for (int i = 0; i < 3; ++i) {
+            backend.copyCode(target, backend.codeBlocks().at(i).toMap().value("position").toInt());
+            const QStringList expected{"int a = 1;", "// example\n\nint b = 2;", "![](example.png) **“标点”**"};
+            QCOMPARE(QGuiApplication::clipboard()->text(), expected[i]);
+        }
+        backend.render(target, true, Qt::gray, Qt::blue, theme.colors());
+        QCOMPARE(doc->toPlainText().toUtf8(), text);
+        QVERIFY(backend.codeBlocks().isEmpty());
+    }
+
+    void richDocuments() {
+        QTemporaryDir root;
+        const auto path = root.filePath("rich.md");
+        const QByteArray svg = "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='40'>"
+                               "<rect width='80' height='40' fill='red'/></svg>";
+        QVERIFY(write(root.filePath("local.svg"), svg));
+        const QByteArray diagram = "flowchart LR\n    A[开始] --> B[完成]";
+        const QByteArray text = "---\r\ntitle: 标题\r\ntags: [一, 二]\r\n---\r\n# 公式\n\n"
+             "行内 $x^2$ 和价格 $20 与 $30。\n\n$$\n\\frac{1}{n}\\sum_{i=1}^{n} x_i\n$$\n\n"
+             "$$\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}$$\n\n"
+             "$$\\notARealCommand{xyz}$$\n\n`$code$`\n\n~~~text\n$no$\n~~~\n\n"
+             "~~~mermaid\n" + diagram + "\n~~~\n\n~~~svg\n" + svg + "\n~~~\n\n"
+             "![站点](local.svg)\n\n~~~mermaid\nnot a diagram\n~~~\n\n## 结束\n";
+        QVERIFY(write(path, text));
+        TestPicker picker;
+        Backend backend(picker);
+        backend.open(QUrl::fromLocalFile(path));
+        QTRY_COMPARE_WITH_TIMEOUT(backend.name(), "rich.md", 10000);
+        QCOMPARE(backend.frontmatter(), "title: 标题\r\ntags: [一, 二]");
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nTextEdit {readOnly: true; width: 600; textFormat: TextEdit.RichText}", QUrl());
+        QScopedPointer<QObject> view(component.create());
+        QVERIFY2(view, qPrintable(component.errorString()));
+        auto *target = view->property("textDocument").value<QQuickTextDocument *>();
+        auto *doc = target->textDocument();
+        Theme theme(root.path());
+        backend.render(target, false, Qt::gray, Qt::blue, theme.colors());
+        QCOMPARE(doc->firstBlock().text(), "公式");
+        const auto plain = doc->toPlainText();
+        QVERIFY(plain.contains("$20 与 $30"));
+        QVERIFY(plain.contains("$code$") && plain.contains("$no$"));
+        QVERIFY(plain.contains("$$\\notARealCommand{xyz}$$"));
+        QVERIFY(plain.contains("not a diagram"));
+        const bool rich = QFileInfo::exists(QCoreApplication::applicationDirPath() + "/renderers/mmdr");
+        QCOMPARE(plain.count(QChar::ObjectReplacementCharacter), rich ? 6 : 2);
+        QCOMPARE(backend.codeBlocks().size(), 4);
+        backend.copyCode(target, backend.codeBlocks().at(1).toMap()["position"].toInt());
+        QCOMPARE(QGuiApplication::clipboard()->text().toUtf8(), diagram);
+        backend.copyCode(target, backend.codeBlocks().at(2).toMap()["position"].toInt());
+        QCOMPARE(QGuiApplication::clipboard()->text().toUtf8(), svg);
+        QCOMPARE(backend.headingPosition("#结束"), doc->find("结束").block().position());
+        backend.render(target, true, Qt::gray, Qt::blue, theme.colors());
+        QCOMPARE(backend.source().toUtf8(), text);
+        QVERIFY(doc->toPlainText().contains("title: 标题"));
+        QVERIFY(doc->toPlainText().contains("$x^2$"));
+    }
+
+    void windowLoadsAndAnswersTheKeyboard() {
+        // A temp language and theme, so the test never depends on the desktop's.
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        TestPicker picker;
+        Backend backend(picker);
+
+        Library library(dir.filePath("library.json"));
+        QQmlApplicationEngine engine;
+        engine.addImageProvider("preview", new PreviewProvider(backend));
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("library", &library);
+        engine.rootContext()->setContextProperty("openingFile", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        checkLibrary(window, backend, library, picker, dir);
+
+        auto *body = item(window->contentItem(), "body");
+        QVERIFY(body);
+        auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        const auto path = dir.filePath("示例.md");
+        const QByteArray md = "**文字** 与 [link](https://example.org)\n\n"
+                              "![说明](https://example.org/a)![图](file:///test)\n\n"
+                              "> Hello\n\n| A | B |\n|:---|:---|\n| 表格值 | 2 |\n\n<em>test</em>\n\n"
+                              "```text\nflowchart LR\n  A --> B\n```\n\n";
+        const QByteArray links = "# 你好\n\n[下一节](#章节-1) 文档：https://example.org/中文路径，然后 http://localhost:4321/x?a=1&b=2#ok。\n\n"
+                                 "(https://example.org/a_(b)). [指定链接](https://example.org/a，b) www.test.org。\n\n"
+                                 "`https://code.test` [禁止](javascript:noop)\n\n```\nhttps://block.test\n```\n\n"
+                                 "## 章节\n\n## 章节\n\n";
+        QVERIFY(write(path, links + md + QByteArray("一行正文\n\n").repeated(200)));
+        picker.url = QUrl::fromLocalFile(path);
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_COMPARE(doc->firstBlock().text(), QString("你好"));
+        QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), 1);
+        QVERIFY(doc->toPlainText().contains("<em>test</em>"));
+        QVERIFY(!doc->toPlainText().contains(QChar::ObjectReplacementCharacter));
+        QVERIFY(doc->toPlainText().contains("[说明][图]"));
+        const auto code = doc->find("flowchart LR");
+        QVERIFY(!code.isNull());
+        QVERIFY(code.currentFrame() != doc->rootFrame());
+        QCOMPARE(code.currentFrame(), doc->find("A --> B").currentFrame());
+        auto *table = doc->find("表格值").currentTable();
+        QVERIFY(table);
+        auto *page = item(window->contentItem(), "page");
+        QVERIFY(page);
+        QCOMPARE(table->cellAt(0, 0).firstCursorPosition().block().text(), "A");
+        checkLinks(window, body, backend);
+        checkScrolling(window, page);
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(page->property("contentY").toReal() > 0);
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_COMPARE(doc->firstBlock().text(), QString("# 你好"));
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_COMPARE(doc->firstBlock().text(), QString("你好"));
+        QVERIFY(page->property("contentY").toReal() > 0);
+        QFile saved(path);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), backend.source().toUtf8());
+        auto *help = window->findChild<QObject *>("help");
+        QTest::keyClick(window, Qt::Key_F1);
+        QTRY_VERIFY(help->property("opened").toBool());
+        // A Material popup animates out: `opened` drops at once, `visible` after.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!help->property("visible").toBool());
+
+        checkReadingTools(window, backend, dir);
+        checkEditor(window, backend, picker, dir, path);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+};
+
+QTEST_MAIN(OmarkTests)
+#include "omark_tests.moc"

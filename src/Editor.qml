@@ -1,0 +1,49 @@
+import QtQuick
+import QtQuick.Controls
+
+SmoothPage {
+    id: view
+    objectName: "editPage"
+    property alias field: source
+    property int zoom
+    property bool searching
+
+    function place(pos: int, offset: real) {
+        source.cursorPosition = Math.max(0, Math.min(pos, source.length))
+        source.forceActiveFocus()
+        scrollTo(source.cursorRectangle.y - offset)
+    }
+
+    TextArea.flickable: TextArea {
+        id: source
+        objectName: "editor"
+        background: null
+        textFormat: TextEdit.PlainText
+        renderType: TextEdit.NativeRendering
+        wrapMode: TextEdit.Wrap
+        persistentSelection: view.searching
+        selectByMouse: true
+        readOnly: backend.busy
+        font.family: "monospace"
+        font.pixelSize: Math.max(11, theme.textSize + 3 + view.zoom)
+        color: theme.foreground
+        selectionColor: theme.colors.selection
+        selectedTextColor: theme.foreground
+        leftPadding: Math.max(18, (view.width - font.pixelSize * 56) / 2)
+        rightPadding: leftPadding
+        topPadding: 24
+        bottomPadding: 48
+        onInputMethodComposingChanged: backend.setComposing(inputMethodComposing)
+        onCursorPositionChanged: view.stopGlide()
+        onPressed: view.stopGlide()
+        Keys.onPressed: event => {
+            if (readOnly || inputMethodComposing) return
+            if (!(event.modifiers & Qt.ControlModifier) && event.key !== Qt.Key_Return
+                    && event.key !== Qt.Key_Enter && event.key !== Qt.Key_Tab && event.key !== Qt.Key_Backtab) return
+            const result = backend.editKey(cursorPosition, selectionStart, selectionEnd, event.key, event.modifiers)
+            if (result.x < 0) return
+            select(result.x, result.y)
+            event.accepted = true
+        }
+    }
+}
