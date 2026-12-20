@@ -120,6 +120,20 @@ private slots:
         QVERIFY2(updates.size() < 10, qPrintable(QString::number(updates.size())));
     }
 
+    void textHighlight() {
+        QTextDocument doc("# comment\n[main]\nname = value\n" + QString(4097, '1'));
+        SourceEdit highlighter(&doc, colors, "ini");
+        QCOMPARE(formatAt(doc, 2, 7).foreground().color(), QColor("#9ece6a"));
+        highlighter.setLanguage("txt");
+        QVERIFY(doc.firstBlock().layout()->formats().isEmpty());
+        QVERIFY(doc.findBlockByNumber(2).layout()->formats().isEmpty());
+        highlighter.setLanguage("json");
+        QVERIFY(doc.lastBlock().layout()->formats().isEmpty());
+        doc.setPlainText("\"title\"\n" + QString(100000, '1'));
+        highlighter.rehighlight();
+        QVERIFY(doc.firstBlock().layout()->formats().isEmpty());
+    }
+
     void highlight() {
         QTextDocument doc("# Title\n- [ ] **b** *i* `c` [t](u)\n````js\n# not\n```\n````\n> q\n---");
         doc.documentLayout(); // Without a layout the document announces no edits, as in an editor it would.

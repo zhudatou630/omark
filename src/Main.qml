@@ -26,6 +26,7 @@ ApplicationWindow {
     property int anchorPosition
     property real anchorY
     property real returnY: -1
+    property real returnX: 0
     property var afterSave: null
     property bool discardClose: false
     color: theme.background
@@ -39,12 +40,17 @@ ApplicationWindow {
     readonly property color surface: Qt.tint(theme.background, Qt.alpha(theme.foreground, 0.075))
     readonly property bool navigating: loaded && available && !editing && !search.visible && !outline.visible
     property bool raw: false
+    readonly property bool sourceView: raw || !backend.markdown
+    property bool wordWrap: true
+    readonly property bool canWrap: loaded && (editing || sourceView)
+    readonly property int sourceWrap: !wordWrap ? TextEdit.NoWrap : backend.longLines ? TextEdit.WrapAnywhere : TextEdit.Wrap
     property int zoom: 0
 
     function display(reset: bool) {
         const fraction = reset ? 0 : page.contentY / Math.max(1, page.contentHeight - page.height)
         lightbox.close()
         if (reset) page.contentX = 0
+        if (sourceView && reset) body.reflow()
         backend.render(body.textDocument, raw, surface, (!theme.light && theme.colors.bright_blue) || theme.colors.blue, theme.colors)
         if (search.visible && !editing) search.refresh()
         page.scrollTo(fraction * (page.contentHeight - page.height))
@@ -52,12 +58,12 @@ ApplicationWindow {
 
     function capture() {
         const view = editing ? editor.item : page
-        if (view.contentY <= 0) return {}
+        if (view.contentY <= 0 && view.contentX <= 0) return {}
         const top = editing ? 0 : body.y
-        const pos = field.positionAt(editing ? field.leftPadding : 1, view.contentY - top + 36)
+        const pos = field.positionAt(view.contentX + (editing ? field.leftPadding : 1), view.contentY - top + 36)
         const mark = backend.anchor(field.textDocument, pos)
         mark.offset = top + field.positionToRectangle(pos).y - view.contentY
-        mark.source = editing || raw
+        mark.source = editing || sourceView
         return mark
     }
     function remember() {
@@ -66,10 +72,11 @@ ApplicationWindow {
     function restore(mark) {
         const view = editing ? editor.item : page
         if (!mark.key) return view.scrollTo(0)
-        const mapSource = mark.source && !editing && !raw
+        const mapSource = mark.source && !editing && !sourceView
         let pos = backend.locate(mapSource ? null : field.textDocument, mark)
         if (mapSource) pos = backend.mapPosition(body.textDocument, pos, false)
         view.scrollTo((editing ? 0 : body.y) + field.positionToRectangle(pos).y - mark.offset)
+        revealColumn(pos)
     }
     function showFiles() {
         Qt.inputMethod.commit()
@@ -105,16 +112,17 @@ ApplicationWindow {
         }
         let sourcePos = 0
         let offset = 24
-        if (pos < 0 && returnY === page.contentY) {
+        if (pos < 0 && returnY === page.contentY && returnX === page.contentX) {
             sourcePos = anchorPosition
             offset = anchorY
-        } else if (pos >= 0 || page.contentY > 0) {
-            if (pos < 0) pos = body.positionAt(1, page.contentY + page.height / 3 - body.y)
+        } else if (pos >= 0 || page.contentY > 0 || page.contentX > 0) {
+            if (pos < 0) pos = body.positionAt(page.contentX + 1, page.contentY + page.height / 3 - body.y)
             offset = body.y + body.positionToRectangle(pos).y - page.contentY
-            sourcePos = raw ? pos : backend.mapPosition(body.textDocument, pos, true)
+            sourcePos = sourceView ? pos : backend.mapPosition(body.textDocument, pos, true)
         }
         editing = true
         editor.item.place(sourcePos, offset)
+        revealColumn(sourcePos)
     }
 
     function toggleEdit() {
@@ -124,8 +132,9 @@ ApplicationWindow {
         const view = editor.item
         anchorPosition = field.cursorPosition
         anchorY = field.cursorRectangle.y - view.contentY
-        if (anchorY < 0 || anchorY > view.height - field.cursorRectangle.height) {
-            anchorPosition = field.positionAt(field.leftPadding, view.contentY + view.height / 3)
+        if (anchorY < 0 || anchorY > view.height - field.cursorRectangle.height
+                || field.cursorRectangle.x < view.contentX || field.cursorRectangle.x > view.contentX + view.width) {
+            anchorPosition = field.positionAt(view.contentX + field.leftPadding, view.contentY + view.height / 3)
             anchorY = field.positionToRectangle(anchorPosition).y - view.contentY
         }
         backend.preparePreview()
@@ -155,7 +164,30 @@ ApplicationWindow {
             guard(() => { discardClose = true; win.close() })
     }
 
+    function revealColumn(pos: int) {
+        if (wordWrap || !canWrap) return
+        const view = editing ? editor.item : page
+        const x = field.x + field.positionToRectangle(pos).x
+        if (x < view.contentX + 16 || x > view.contentX + view.width - 32)
+            view.contentX = Math.max(0, Math.min(view.contentWidth - view.width, x - view.width / 3))
+    }
+    function toggleWrap() {
+        const view = editing ? editor.item : page
+        const top = editing ? 0 : body.y
+        let pos = field.cursorPosition
+        const caret = field.cursorRectangle
+        if ((!editing && !search.matches.length) || caret.y + top < view.contentY || caret.y + top > view.contentY + view.height
+                || caret.x < view.contentX || caret.x > view.contentX + view.width)
+            pos = field.positionAt(view.contentX + (editing ? field.leftPadding : 1), view.contentY - top + 36)
+        const offset = field.positionToRectangle(pos).y - view.contentY
+        returnY = -1
+        wordWrap = !wordWrap
+        view.contentX = 0
+        view.scrollTo(field.positionToRectangle(pos).y - offset)
+        revealColumn(pos)
+    }
     function toggleSource() {
+        page.contentX = 0
         returnY = -1
         raw = !raw
         display(false)
@@ -188,6 +220,7 @@ ApplicationWindow {
         function onConfirmOpen(url: url) { win.guard(() => backend.open(url, true)) }
         function onCanceled() { win.afterSave = null }
         function onSaved() {
+            if (!backend.markdown) win.raw = false
             library.visit(backend.path)
             const next = win.afterSave
             win.afterSave = null
@@ -200,13 +233,17 @@ ApplicationWindow {
             if (wasEditing && win.raw) { win.raw = false; changed = true }
             if (changed) win.display(false)
             if (!wasEditing) return
-            const pos = backend.mapPosition(body.textDocument, win.anchorPosition, false)
+            const pos = win.sourceView ? win.anchorPosition : backend.mapPosition(body.textDocument, win.anchorPosition, false)
             page.scrollTo(win.anchorPosition === 0 ? 0 : body.y + body.positionToRectangle(pos).y - win.anchorY)
+            if (win.sourceView) win.revealColumn(pos)
+            else page.contentX = 0
             win.returnY = page.contentY
+            win.returnX = page.contentX
             page.forceActiveFocus()
         }
         function onLoaded() {
             win.starting = false
+            win.wordWrap = true
             win.editing = false
             editor.active = false
             win.returnY = -1
@@ -251,7 +288,8 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+S"; enabled: win.available && win.loaded; onActivated: win.save(false) }
     Shortcut { sequence: "Ctrl+Shift+S"; enabled: win.available && win.loaded; onActivated: win.save(true) }
     Shortcut { sequence: "Ctrl+E"; enabled: win.available && win.loaded; onActivated: win.toggleEdit() }
-    Shortcut { sequence: "Ctrl+U"; enabled: win.available && win.loaded && !win.editing; onActivated: win.toggleSource() }
+    Shortcut { sequence: "Alt+Z"; enabled: win.canWrap && win.available; onActivated: win.toggleWrap() }
+    Shortcut { sequence: "Ctrl+U"; enabled: backend.markdown && win.available && win.loaded && !win.editing; onActivated: win.toggleSource() }
     Shortcut { sequence: "Ctrl+F"; enabled: win.loaded && win.available; onActivated: { outline.close(); search.show() } }
     Shortcut { sequence: "Escape"; enabled: search.visible && !query.activeFocus; onActivated: search.close() }
     Shortcut { sequence: "Ctrl+B"; enabled: win.available && !win.editing && backend.outline.length > 0 && !search.visible; onActivated: outline.visible ? outline.close() : outline.open() }
@@ -283,7 +321,7 @@ ApplicationWindow {
             font.family: "JetBrainsMono Nerd Font"
             font.pixelSize: 16
             text: actionButton.glyph
-            color: theme.foreground
+            color: actionButton.checked ? theme.accent : theme.foreground
         }
     }
 
@@ -320,7 +358,7 @@ ApplicationWindow {
             ActionButton {
                 objectName: "open"
                 glyph: "\uf07c"
-                text: qsTr("Open Markdown") + "  Ctrl+O"
+                text: qsTr("Open file") + "  Ctrl+O"
                 enabled: !backend.busy
                 onClicked: { Qt.inputMethod.commit(); backend.choose() }
             }
@@ -361,6 +399,18 @@ ApplicationWindow {
                 glyph: win.immersive ? "\uf066" : "\uf065"
                 text: qsTr("Immersive reading") + "  F11"
                 onClicked: win.immersive = !win.immersive
+            }
+            ActionButton {
+                objectName: "wordWrap"
+                visible: win.canWrap && win.width >= 580
+                enabled: !backend.busy
+                glyph: "↩"
+                text: qsTr("Word wrap") + "  Alt+Z"
+                checked: win.wordWrap
+                Accessible.checkable: true
+                Accessible.checked: win.wordWrap
+                focusPolicy: Qt.NoFocus
+                onClicked: win.toggleWrap()
             }
             ActionButton {
                 visible: win.loaded
@@ -434,6 +484,7 @@ ApplicationWindow {
                 const pos = matches[current]
                 win.field.select(pos, pos + query.text.length)
                 if (!win.editing) page.scrollTo(body.y + body.positionToRectangle(pos).y - page.height / 3)
+                win.revealColumn(pos)
             }
             TextField {
                 id: query
@@ -535,7 +586,7 @@ ApplicationWindow {
             visible: text.length > 0
             padding: 8
             horizontalAlignment: Text.AlignHCenter
-            text: backend.diskNotice
+            text: backend.diskNotice || (backend.largeMarkdown ? qsTr("Large Markdown file · Showing source only") : "")
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: theme.colors.orange
@@ -603,9 +654,9 @@ ApplicationWindow {
                 id: body
                 parent: sheet
                 objectName: "body"
-                x: Math.max(16, (page.width - width) / 2)
+                x: wrapMode === TextEdit.NoWrap ? 16 : Math.max(16, (page.width - width) / 2)
                 y: metadata.visible ? metadata.y + metadata.height + 12 : 30
-                readonly property int textSize: Math.max(11, theme.textSize + (win.raw ? 3 : 5) + win.zoom)
+                readonly property int textSize: Math.max(11, theme.textSize + (win.sourceView ? 3 : 5) + win.zoom)
                 readonly property real columnWidth: Math.min(page.width - Math.min(80, page.width * 0.1), textSize * 45)
                 onColumnWidthChanged: Qt.callLater(reflow)
                 onTextSizeChanged: Qt.callLater(reflow)
@@ -624,9 +675,9 @@ ApplicationWindow {
                 readOnly: true
                 selectByMouse: true
                 persistentSelection: search.visible
-                wrapMode: TextEdit.Wrap
+                wrapMode: win.sourceView ? win.sourceWrap : TextEdit.Wrap
                 textFormat: TextEdit.RichText
-                font.family: win.raw ? "monospace" : "Sarasa UI SC"
+                font.family: win.sourceView ? "monospace" : "Sarasa UI SC"
                 color: theme.foreground
                 selectionColor: theme.colors.selection
                 selectedTextColor: theme.foreground
@@ -736,7 +787,7 @@ ApplicationWindow {
             RowLayout {
                 Layout.alignment: Qt.AlignHCenter
                 Button {
-                    text: qsTr("Open Markdown") + "  Ctrl+O"
+                    text: qsTr("Open file") + "  Ctrl+O"
                     Material.roundedScale: theme.radius
                     onClicked: backend.choose()
                 }
@@ -752,7 +803,7 @@ ApplicationWindow {
             anchors.fill: page
             active: false
             visible: win.editing
-            sourceComponent: Editor { zoom: win.zoom; searching: search.visible }
+            sourceComponent: Editor { zoom: win.zoom; searching: search.visible; sourceWrap: win.sourceWrap }
         }
         DropArea {
             anchors.fill: parent
@@ -883,14 +934,16 @@ ApplicationWindow {
             LayoutMirroring.childrenInherit: true
             Repeater {
                 model: [
-                    ["Ctrl+N / Ctrl+O", qsTr("New") + " / " + qsTr("Open Markdown")],
+                    ["Ctrl+N / Ctrl+O", qsTr("New") + " / " + qsTr("Open file")],
                     ["Ctrl+P", qsTr("Quick open")],
                     ["Ctrl+D / Ctrl+Shift+D", qsTr("Add favorite") + " / " + qsTr("Favorite folder")],
                     ["Ctrl+E", qsTr("Edit source") + " / " + qsTr("Read")],
                     ["Ctrl+S / Ctrl+Shift+S", qsTr("Save") + " / " + qsTr("Save as")],
-                    ...(win.editing ? [["Ctrl+B / I / K / `", qsTr("Bold, italic, link, code")],
-                                       ["Ctrl+Z / Ctrl+Shift+Z", qsTr("Undo / redo")]] : [["Ctrl+U", qsTr("View source")],
-                                       ["Ctrl+B", qsTr("Outline")]]),
+                    ...(win.editing ? [["Ctrl+Z / Ctrl+Shift+Z", qsTr("Undo / redo")]] : []),
+                    ...(!backend.markdown ? [] : win.editing
+                        ? [["Ctrl+B / I / K / `", qsTr("Bold, italic, link, code")]]
+                        : [["Ctrl+U", qsTr("View source")], ["Ctrl+B", qsTr("Outline")]]),
+                    ...(win.canWrap ? [["Alt+Z", qsTr("Word wrap")]] : []),
                     ["Ctrl+F", qsTr("Find in document")],
                     ["Ctrl + / − / 0", qsTr("Text size")],
                     ...(win.editing ? [] : [["F11", qsTr("Immersive reading")],

@@ -37,6 +37,12 @@ void importMarkdown(QTextDocument &doc, QString text) {
     }
 }
 
+// New files have no path and start as Markdown.
+bool isMarkdown(const QString &path) {
+    static const QStringList suffixes{"md", "markdown", "mdown", "mkd", "mdx"};
+    return path.isEmpty() || suffixes.contains(QFileInfo(path).suffix().toLower());
+}
+
 struct ReadResult {
     QString source;
     QString error;
@@ -48,20 +54,21 @@ ReadResult readFile(const QString &path, const QByteArray &known) {
     QFile file(path);
     if (!QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly))
         return {{}, Backend::tr("Cannot open this file")};
-    // shortcut: bound whole-document layout until large documents are paged.
-    constexpr int limit = 2 * 1024 * 1024;
-    const QByteArray bytes = file.read(limit + 1);
+    const QByteArray bytes = file.read(SourceFile::maxBytes + 1);
     if (file.error() != QFileDevice::NoError)
         return {{}, file.errorString()};
-    if (bytes.size() > limit)
-        return {{}, Backend::tr("File exceeds 2 MiB")};
+    if (bytes.size() > SourceFile::maxBytes)
+        return {{}, SourceFile::sizeError(bytes.size(), {})};
     // A disk check that finds the known bytes skips asset preparation.
     if (bytes == known)
         return {{}, {}, {}, bytes};
     if (bytes.contains('\0') || !bytes.isValidUtf8())
         return {{}, Backend::tr("Expected UTF-8 text")};
     const auto source = QString::fromUtf8(bytes);
-    return {source, {}, prepareMarkdown(source, path), bytes};
+    if (const auto error = SourceFile::sizeError(bytes.size(), source); !error.isEmpty())
+        return {{}, error};
+    const bool render = isMarkdown(path) && bytes.size() <= SourceFile::normalBytes;
+    return {source, {}, render ? prepareMarkdown(source, path) : MarkdownAssets{}, bytes};
 }
 
 struct Run { int start, end; QTextCharFormat style; };
@@ -202,6 +209,7 @@ void Backend::open(const QUrl &url, bool discard) {
 
 void Backend::adopt(const QString &path, const QByteArray &bytes, const QString &source, const MarkdownAssets &assets) {
     m_file = {path, bytes};
+    m_large = bytes.size() > SourceFile::normalBytes;
     m_previewPath = path;
     m_source = source;
     m_assets = assets;
@@ -280,6 +288,29 @@ void Backend::newFile() {
     resetEditor();
 }
 
+bool Backend::markdown() const {
+    return !m_large && isMarkdown(m_file.path);
+}
+
+bool Backend::largeMarkdown() const {
+    return m_large && isMarkdown(m_file.path);
+}
+
+bool Backend::longLines() const {
+    // Qt's word-boundary wrapping can stall on huge unbroken strings.
+    int length = 0;
+    for (QChar c : m_source) {
+        if (c == '\n' || c == '\r') length = 0;
+        else if (++length > 4096) return true;
+    }
+    return false;
+}
+
+QString Backend::syntax() const {
+    if (m_large) return {};
+    return markdown() ? QStringLiteral("markdown") : QFileInfo(m_file.path).suffix();
+}
+
 bool Backend::modified() const {
     return m_editor && m_editor->document()->isModified();
 }
@@ -299,7 +330,7 @@ bool Backend::attach(QQuickTextDocument *target, const QVariantMap &colors) {
         return false;
     }
     doc->setModified(false);
-    m_editor = new SourceEdit(doc, colors);
+    m_editor = new SourceEdit(doc, colors, syntax());
     connect(doc, &QTextDocument::modificationChanged, this, &Backend::modifiedChanged);
     // Undoing back to the saved text makes a pending disk change loadable again.
     connect(doc, &QTextDocument::modificationChanged, this, [this](bool changed) {
@@ -316,7 +347,7 @@ QPoint Backend::editKey(int position, int start, int end, int key, int modifiers
     QTextCursor cursor(m_editor->document());
     cursor.setPosition(position == start ? end : start);
     cursor.setPosition(position, QTextCursor::KeepAnchor);
-    if (!SourceEdit::key(cursor, key, modifiers)) return {-1, -1};
+    if (!SourceEdit::key(cursor, key, modifiers, markdown())) return {-1, -1};
     return {cursor.anchor(), cursor.position()};
 }
 
@@ -340,7 +371,16 @@ void Backend::writeFile(const QString &path) {
     watch();
     setDiskNotice({});
     m_name = QFileInfo(m_file.path).fileName();
-    if (m_editor) m_editor->document()->setModified(false);
+    const bool large = m_file.bytes.size() > SourceFile::normalBytes;
+    if (m_large != large) {
+        m_large = large;
+        m_previewPath.clear();
+    }
+    if (m_previewPath != m_file.path) emit previewChanged();
+    if (m_editor) {
+        m_editor->setLanguage(syntax()); // Save as may change the suffix.
+        m_editor->document()->setModified(false);
+    }
     emit nameChanged();
     emit saved();
 }
@@ -358,6 +398,24 @@ void Backend::preparePreview() {
     const auto source = editorText();
     if (m_previewPath == m_file.path && (source == m_source || source == SourceFile::normalize(m_source))) {
         emit previewReady(false);
+        return;
+    }
+    // Unsaved Markdown can cross the preview limit in either direction (including undo).
+    if (isMarkdown(m_file.path)) {
+        const bool large = modified()
+            ? source.size() > SourceFile::normalBytes / 3 && source.toUtf8().size() > SourceFile::normalBytes
+            : m_file.bytes.size() > SourceFile::normalBytes;
+        if (large != m_large) {
+            m_large = large;
+            m_editor->setLanguage(syntax());
+        }
+    }
+    if (!markdown()) {
+        m_assets = {};
+        m_source = source;
+        m_previewPath = m_file.path;
+        emit previewChanged();
+        emit previewReady(true);
         return;
     }
     m_busy = true;
@@ -459,8 +517,14 @@ void Backend::render(QQuickTextDocument *target, bool raw, QColor surface, QColo
     m_codeBlocks.clear();
     // Remove overlays before replacing the document: their offsets belong to the old text.
     emit indexed();
-    if (raw) {
+    if (raw || !markdown()) {
         doc->setPlainText(m_source);
+        if (!markdown()) {
+            QTextCursor cursor(doc);
+            cursor.beginEditBlock();
+            highlightCode(doc, 0, doc->characterCount(), QFileInfo(m_file.path).suffix(), colors);
+            cursor.endEditBlock();
+        }
         return;
     }
     doc->setIndentWidth(24);

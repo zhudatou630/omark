@@ -73,6 +73,24 @@ QString writeError(const QString &path, const QString &reason) {
 }
 } // namespace
 
+QString SourceFile::sizeError(qsizetype bytes, QStringView text) {
+    if (bytes <= normalBytes) return {};
+    if (bytes > maxBytes) return QCoreApplication::tr("File exceeds %1 MiB").arg(maxBytes / (1024 * 1024));
+    // Qt lays out the whole document. Dense blocks and very long lines have different costs.
+    int lines = 1, column = 0;
+    for (qsizetype i = 0; i < text.size(); ++i) {
+        const auto c = text[i];
+        if (c == '\n' || c == '\r' || c == QChar::ParagraphSeparator) {
+            if (c == '\r' && i + 1 < text.size() && text[i + 1] == '\n') ++i;
+            if (++lines > 150000) return QCoreApplication::tr("Large file exceeds 150,000 lines");
+            column = 0;
+        } else if (++column > 65536) {
+            return QCoreApplication::tr("Large file contains a line longer than 65,536 characters");
+        }
+    }
+    return {};
+}
+
 QString SourceFile::normalize(QString source) {
     return source.replace("\r\n", "\n").replace('\r', '\n');
 }
@@ -97,7 +115,7 @@ QString SourceFile::save(const QString &normalized, const QString &destination) 
     if (SourceFile{target, data}.text() != normalized)
         return QCoreApplication::tr("This text cannot be edited without changing special characters");
     if (same && !info.isWritable()) return writeError(target, QString::fromLocal8Bit(strerror(EACCES)));
-    if (data.size() > 2 * 1024 * 1024) return QCoreApplication::tr("File exceeds 2 MiB");
+    if (const auto error = sizeError(data.size(), normalized); !error.isEmpty()) return error;
     const QString output = same ? canonical : target;
     QTemporaryFile temp(QFileInfo(output).absolutePath() + "/.omark-XXXXXX");
     if (!temp.open()) return writeError(target, temp.errorString());

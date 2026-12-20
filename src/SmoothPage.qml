@@ -49,6 +49,11 @@ Flickable {
         target: null
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
         onWheel: event => {
+            if (page.contentWidth > page.width && (event.angleDelta.x || event.pixelDelta.x || event.modifiers & Qt.ShiftModifier)) {
+                const dx = event.pixelDelta.x || (event.angleDelta.x || event.angleDelta.y) * 0.8
+                page.contentX = Math.max(0, Math.min(page.contentWidth - page.width, page.contentX - dx))
+                if (!event.angleDelta.y || event.modifiers & Qt.ShiftModifier) return
+            }
             // Wayland supplies pixel deltas even for a notched wheel. Only gestures have phases.
             if (event.phase !== Qt.NoScrollPhase || !event.angleDelta.y) {
                 if (event.pixelDelta.y)

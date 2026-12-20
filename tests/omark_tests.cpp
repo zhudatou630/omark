@@ -440,6 +440,104 @@ class OmarkTests : public QObject {
         QCOMPARE(topBlock(), before);
     }
 
+    static void checkWrap(QQuickWindow *window, Backend &backend, const QTemporaryDir &dir) {
+        auto *root = window->contentItem();
+        auto *page = item(root, "page");
+        auto *button = item(root, "wordWrap");
+        const auto path = dir.filePath("wrap.log");
+        const auto line = QByteArray("some words ").repeated(80) + "xyz";
+        QVERIFY(write(path, line));
+        backend.openPath(path);
+        QTRY_COMPARE(backend.path(), path);
+        QVERIFY(button->isVisible() && button->property("checked").toBool());
+        QCOMPARE(page->property("contentWidth").toReal(), page->width());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, button->mapToScene(button->boundingRect().center()).toPoint());
+        QTRY_VERIFY(page->property("contentWidth").toReal() > 5 * page->width());
+        const QPointF point(300, 225);
+        QWheelEvent wheel(point, window->mapToGlobal(point), {}, {0, -120}, Qt::NoButton,
+                          Qt::ShiftModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(window, &wheel);
+        QVERIFY(page->property("contentX").toReal() > 0);
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(item(root, "query")->hasActiveFocus());
+        for (auto key : {Qt::Key_X, Qt::Key_Y, Qt::Key_Z}) QTest::keyClick(window, key);
+        QTRY_VERIFY(page->property("contentX").toReal() > 4 * page->width());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        auto *edit = item(root, "editPage");
+        auto *input = item(root, "editor");
+        QVERIFY(edit && input);
+        QTRY_VERIFY(edit->property("contentWidth").toReal() > 5 * edit->width());
+        QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+        QTRY_VERIFY(edit->property("contentX").toReal() > 4 * edit->width());
+        QTest::keyClick(window, Qt::Key_Z, Qt::AltModifier);
+        QTRY_COMPARE(edit->property("contentX").toReal(), 0.0);
+        QCOMPARE(input->property("cursorPosition").toInt(), line.size());
+        QVERIFY(!backend.modified());
+        QCOMPARE(backend.editorText().toUtf8(), line);
+        QTest::keyClick(window, Qt::Key_Z, Qt::AltModifier);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(page->property("contentX").toReal() > 4 * page->width());
+        backend.newFile();
+        QVERIFY(window->property("wordWrap").toBool());
+        QVERIFY(!button->isVisible());
+    }
+
+    static void checkTextFiles(QQuickWindow *window, Backend &backend, TestPicker &picker, const QTemporaryDir &dir) {
+        auto *root = window->contentItem();
+        auto *page = item(root, "page");
+        auto *doc = item(root, "body")->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        const auto text = dir.filePath("notes.TXT"), json = dir.filePath("settings.JSON");
+        QByteArray bytes = "\xef\xbb\xbf# 标题\r\n";
+        for (int i = 0; i < 1000; ++i) bytes += QByteArray::number(i) + "  **literal**\r\n";
+        bytes += "- last";
+        QVERIFY(write(text, bytes));
+        QVERIFY(write(json, "{\"enabled\":true,\"count\":3}"));
+        backend.openPath(text);
+        QTRY_COMPARE(backend.path(), text);
+        QCOMPARE(doc->toPlainText(), backend.editorText());
+        QVERIFY(backend.outline().isEmpty());
+        page->setProperty("contentY", 8100);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        auto *input = item(root, "editor");
+        QVERIFY(input && input->hasActiveFocus());
+        const int cursor = input->property("cursorPosition").toInt();
+        QVERIFY(cursor > 0);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(!window->property("editing").toBool());
+        QCOMPARE(page->property("contentY").toReal(), 8100.0);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QCOMPARE(input->property("cursorPosition").toInt(), cursor);
+        QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTest::keyClick(window, Qt::Key_B, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTest::keyClick(window, Qt::Key_X);
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QFile saved(text);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), bytes + "\r\n    x");
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_COMPARE(doc->toPlainText(), backend.editorText());
+        page->setProperty("contentY", 8100);
+        backend.openPath(json);
+        QTRY_COMPARE(backend.path(), json);
+        QCOMPARE(doc->toPlainText(), backend.editorText());
+        QVERIFY(doc->find("enabled").charFormat().hasProperty(QTextFormat::ForegroundBrush));
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        auto *source = item(root, "editor")->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        QVERIFY(!source->firstBlock().layout()->formats().isEmpty());
+        picker.url = QUrl::fromLocalFile(dir.filePath("converted.md"));
+        backend.save(true);
+        QVERIFY(backend.markdown());
+        QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_B, Qt::ControlModifier);
+        QCOMPARE(backend.editorText(), QString("{\"enabled\":true,\"count\":3}****"));
+        backend.open(QUrl::fromLocalFile(text), true);
+        QTRY_COMPARE(backend.path(), text);
+        QCOMPARE(page->property("contentY").toReal(), 8100.0);
+    }
+
     static void checkEditor(QQuickWindow *window, Backend &backend, TestPicker &picker,
                             const QTemporaryDir &dir, const QString &path) {
         auto *body = item(window->contentItem(), "body");
@@ -592,7 +690,7 @@ private slots:
         QCOMPARE(backend.source(), "# 中文\r\n");
         backend.open(QUrl("https://example.org/a.md"));
         QCOMPARE(errors.count(), 1);
-        for (const auto &data : {QByteArray("a\0b", 3), QByteArray("\xff"), QByteArray(2097153, 'a')}) {
+        for (const auto &data : {QByteArray("a\0b", 3), QByteArray("\xff"), QByteArray(SourceFile::maxBytes + 1, 'a')}) {
             QVERIFY(write(path, data));
             backend.choose();
             QTRY_VERIFY(!backend.busy());
@@ -601,6 +699,27 @@ private slots:
         QTRY_COMPARE(errors.count(), 5);
         QCOMPARE(loaded.count(), 1);
         QCOMPARE(backend.source(), "# 中文\r\n");
+    }
+
+    void largeMarkdownAsText() {
+        QTemporaryDir dir;
+        TestPicker picker;
+        Backend backend(picker);
+        const auto path = dir.filePath("large.md");
+        const auto line = QByteArray("# ") + QByteArray(1021, 'a') + "\n";
+        const auto bytes = line.repeated(SourceFile::maxBytes / line.size());
+        QVERIFY(write(path, bytes));
+        backend.openPath(path);
+        QTRY_COMPARE(backend.path(), path);
+        QVERIFY(backend.largeMarkdown());
+        QVERIFY(!backend.markdown());
+        QCOMPARE(backend.source().toUtf8(), bytes);
+        QSignalSpy errors(&backend, &Backend::failed);
+        const auto invalid = dir.filePath("long.json");
+        QVERIFY(write(invalid, QByteArray(SourceFile::normalBytes + 1, 'a')));
+        backend.openPath(invalid);
+        QTRY_COMPARE(errors.count(), 1);
+        QCOMPARE(backend.path(), path);
     }
 
     void followsTextSize() {
@@ -917,6 +1036,8 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
         checkLibrary(window, backend, library, picker, dir);
+        checkTextFiles(window, backend, picker, dir);
+        checkWrap(window, backend, dir);
 
         auto *body = item(window->contentItem(), "body");
         QVERIFY(body);
@@ -953,8 +1074,11 @@ private slots:
         QVERIFY(page->property("contentY").toReal() > 0);
         QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
         QTRY_COMPARE(doc->firstBlock().text(), QString("# 你好"));
+        QTest::keyClick(window, Qt::Key_Z, Qt::AltModifier);
+        QCOMPARE(body->property("wrapMode").toInt(), int(QTextOption::NoWrap));
         QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
         QTRY_COMPARE(doc->firstBlock().text(), QString("你好"));
+        QVERIFY(body->property("wrapMode").toInt() != int(QTextOption::NoWrap));
         QVERIFY(page->property("contentY").toReal() > 0);
         QFile saved(path);
         QVERIFY(saved.open(QIODevice::ReadOnly));

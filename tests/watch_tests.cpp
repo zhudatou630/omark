@@ -73,6 +73,32 @@ private slots:
         QCOMPARE(ready.first().first().toBool(), false);
     }
 
+    void undoRestoresLargeMarkdownMode() {
+        FakePicker picker;
+        Backend backend(picker);
+        const auto line = QByteArray(1023, 'a') + "\n";
+        const auto bytes = line.repeated(2049);
+        const auto path = open(backend, "large.md", bytes);
+        auto *doc = edit(backend);
+        QTextCursor cursor(doc);
+        cursor.select(QTextCursor::Document);
+        cursor.insertText("# small");
+        backend.preparePreview();
+        QTRY_VERIFY(!backend.busy());
+        QVERIFY(backend.markdown());
+        doc->undo();
+        QVERIFY(!backend.modified());
+        backend.preparePreview();
+        QVERIFY(backend.largeMarkdown());
+        QCOMPARE(backend.source().toUtf8(), bytes);
+        replace(path, QByteArray(SourceFile::normalBytes + 1, 'a'));
+        QTRY_VERIFY(!backend.diskNotice().isEmpty());
+        QCOMPARE(backend.source().toUtf8(), bytes);
+        replace(path, "# small again");
+        QTRY_VERIFY(backend.markdown());
+        QVERIFY(backend.diskNotice().isEmpty());
+    }
+
     void cleanFileReloads() {
         FakePicker picker;
         Backend backend(picker);

@@ -45,7 +45,7 @@ int main(int argc, char *argv[]) {
     QCommandLineParser parser;
     parser.addHelpOption();
     parser.addVersionOption();
-    parser.addPositionalArgument("file", "Markdown", "[file]");
+    parser.addPositionalArgument("file", "Markdown or UTF-8 text", "[file]");
     parser.process(app);
     const auto files = parser.positionalArguments();
     if (files.size() > 1)

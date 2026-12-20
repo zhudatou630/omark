@@ -22,9 +22,12 @@ class Backend : public QObject {
     Q_PROPERTY(bool hasMath READ hasMath NOTIFY previewChanged)
     Q_PROPERTY(QString name READ name NOTIFY nameChanged)
     Q_PROPERTY(QString path READ path NOTIFY nameChanged)
+    Q_PROPERTY(bool markdown READ markdown NOTIFY previewChanged)
+    Q_PROPERTY(bool largeMarkdown READ largeMarkdown NOTIFY previewChanged)
     Q_PROPERTY(QString diskNotice READ diskNotice NOTIFY diskNoticeChanged)
     Q_PROPERTY(bool modified READ modified NOTIFY modifiedChanged)
     Q_PROPERTY(bool empty READ empty NOTIFY previewChanged)
+    Q_PROPERTY(bool longLines READ longLines NOTIFY previewChanged)
     Q_PROPERTY(QVariantList outline READ outline NOTIFY indexed)
     Q_PROPERTY(QVariantList quotes READ quotes NOTIFY indexed)
     Q_PROPERTY(QVariantList codeBlocks READ codeBlocks NOTIFY indexed)
@@ -36,6 +39,9 @@ public:
     bool hasMath() const { return !m_assets.formulas.isEmpty(); }
     QString name() const { return m_name; }
     QString path() const { return m_file.path; }
+    bool markdown() const;
+    bool largeMarkdown() const;
+    bool longLines() const;
     QString diskNotice() const { return m_diskNotice; }
     bool empty() const { return m_source.isEmpty(); }
     QString source() const { return m_source; }
@@ -91,6 +97,7 @@ private:
     void setPicking(bool picking);
     void writeFile(const QString &path);
     void resetEditor();
+    QString syntax() const;
     void adopt(const QString &path, const QByteArray &bytes, const QString &source, const MarkdownAssets &assets);
     void watch();
     void checkDisk();
@@ -103,6 +110,7 @@ private:
     QString m_diskNotice;
     SourceMap m_map;
     bool m_mapped = false;
+    bool m_large = false;
     bool m_picking = false;
     QString m_previewPath;
     QPointer<SourceEdit> m_editor;

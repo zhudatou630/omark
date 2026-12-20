@@ -1,6 +1,6 @@
 # Omark
 
-为 [Omarchy](https://omarchy.org/) 构建的原生 Markdown 阅读器和源码编辑器。双击正文即可编辑对应源码，按 `Ctrl+E` 返回原处预览，无需先保存。
+为 [Omarchy](https://omarchy.org/) 构建的原生轻量文本阅读器与编辑器，专注于 Markdown。双击正文即可编辑对应源码，按 `Ctrl+E` 返回原处预览，无需先保存。
 
 ![Omark 阅读模式：中文排版、表格和 Python 代码高亮](docs/reading.png)
 
@@ -35,7 +35,13 @@ bin/renderers
 cmake --install build --prefix "$HOME/.local"
 ```
 
-不带参数运行 `omark` 打开首页，或用 `omark 文件名.md` 直接阅读。支持不超过 2 MiB 的 UTF-8 文件。图片从文档所在目录及其子目录加载，不请求网络图片。
+不带参数运行 `omark` 打开首页，或用 `omark 文件名.md` 直接阅读。支持不超过 10 MiB 的 UTF-8 文件。图片从文档所在目录及其子目录加载，不请求网络图片。
+
+超过 2 MiB 的文件以纯文本打开，仍可搜索、编辑和保存；Markdown 只显示源码，不做排版预览。此时最多 150,000 行、每行最多 65,536 个 UTF-16 码元。打开与保存使用相同限制，按实际文件字节数计算（含 BOM 和换行）。超限时提示原因，不截断文件或覆盖原件。
+
+新建文件默认为 Markdown（`.md`、`.markdown`、`.mdown`、`.mkd`、`.mdx`）。其他文件按原文显示，不解析 Markdown，也不自动续写列表。可直接打开 `omark notes.txt`、`omark settings.json`，或通过「另存为」更改扩展名。
+
+JSON、JSONC、YAML、TOML、INI、CONF 和常见源码在阅读、编辑时提供基础语法高亮，不会自动格式化。大文件和超长行会跳过高亮。
 
 ## 常用快捷键
 
@@ -44,8 +50,9 @@ cmake --install build --prefix "$HOME/.local"
 | `Ctrl+P` | 搜索收藏和最近文件 |
 | `Ctrl+D` / `Ctrl+Shift+D` | 收藏当前文件 / 添加收藏目录 |
 | `Ctrl+F` | 文内搜索 |
-| `Ctrl+B` | 阅读时打开大纲，编辑时切换粗体 |
+| `Ctrl+B` | Markdown：阅读时打开大纲，编辑时切换粗体 |
 | `Ctrl+E` | 切换阅读与编辑 |
+| `Alt+Z` | 切换自动换行（纯文本、Markdown 源码和编辑模式）。打开新文件时默认开启，不改变文件内容 |
 | `Ctrl+S` / `Ctrl+Shift+S` | 保存 / 另存为 |
 | `F11` | 切换沉浸阅读 |
 | `F1` | 查看快捷键 |

@@ -75,7 +75,7 @@ void PortalFilePicker::clearPending() {
 void PortalFilePicker::openFile(const QString &folder) {
     QVariantMap options;
     if (!folder.isEmpty()) options.insert("current_folder", QFile::encodeName(folder) + '\0');
-    startRequest(Open, tr("Open Markdown"), options);
+    startRequest(Open, tr("Open file"), options);
 }
 
 void PortalFilePicker::chooseFolder() {
@@ -83,7 +83,7 @@ void PortalFilePicker::chooseFolder() {
 }
 
 void PortalFilePicker::saveFile(const QString &name) {
-    startRequest(Save, tr("Save Markdown"), {{"current_name", name}});
+    startRequest(Save, tr("Save as"), {{"current_name", name}});
 }
 
 void PortalFilePicker::startRequest(Mode mode, const QString &title, QVariantMap options) {
@@ -107,8 +107,8 @@ void PortalFilePicker::startRequest(Mode mode, const QString &title, QVariantMap
         emit failed();
         return;
     }
-    const PortalFileFilters filters{{"Markdown", {{0, "*.[mM][dD]"}, {0, "*.markdown"}}},
-                                    {tr("All files"), {{0, "*"}}}};
+    const PortalFileFilters filters{{tr("All files"), {{0, "*"}}},
+                                    {"Markdown", {{0, "*.[mM][dD]"}, {0, "*.markdown"}}}};
     auto call = QDBusMessage::createMethodCall(service, "/org/freedesktop/portal/desktop",
                                                 "org.freedesktop.portal.FileChooser", mode == Save ? "SaveFile" : "OpenFile");
     options.insert("handle_token", token);

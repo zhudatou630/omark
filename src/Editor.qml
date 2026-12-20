@@ -6,6 +6,8 @@ SmoothPage {
     objectName: "editPage"
     property alias field: source
     property int zoom
+    required property int sourceWrap
+    ScrollBar.horizontal: ScrollBar {}
     property bool searching
 
     function place(pos: int, offset: real) {
@@ -20,7 +22,7 @@ SmoothPage {
         background: null
         textFormat: TextEdit.PlainText
         renderType: TextEdit.NativeRendering
-        wrapMode: TextEdit.Wrap
+        wrapMode: view.sourceWrap
         persistentSelection: view.searching
         selectByMouse: true
         readOnly: backend.busy
@@ -29,7 +31,7 @@ SmoothPage {
         color: theme.foreground
         selectionColor: theme.colors.selection
         selectedTextColor: theme.foreground
-        leftPadding: Math.max(18, (view.width - font.pixelSize * 56) / 2)
+        leftPadding: wrapMode === TextEdit.NoWrap ? 18 : Math.max(18, (view.width - font.pixelSize * 56) / 2)
         rightPadding: leftPadding
         topPadding: 24
         bottomPadding: 48

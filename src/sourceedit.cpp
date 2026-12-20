@@ -1,4 +1,5 @@
 #include "sourceedit.h"
+#include "codehighlight.h"
 
 #include <QColor>
 #include <QRegularExpression>
@@ -21,7 +22,7 @@ QString trimEnd(QString s) {
     return s;
 }
 
-bool newline(QTextCursor &c) {
+bool newline(QTextCursor &c, bool markdown) {
     if (c.hasSelection())
         return false;
     const QTextBlock block = c.block();
@@ -30,8 +31,8 @@ bool newline(QTextCursor &c) {
     QString lead = m.captured(1);
     bool marker = m.hasCaptured(2);
     int length = m.capturedLength(0);
-    // In a fence only the indent carries over.
-    if (block.previous().userState() > 0) {
+    // Outside Markdown and inside fences, only carry over indentation.
+    if (!markdown || block.previous().userState() > 0) {
         static const QRegularExpression space("^[ \t]*");
         lead = space.match(text).captured();
         marker = false;
@@ -60,14 +61,14 @@ bool newline(QTextCursor &c) {
     return true;
 }
 
-bool indent(QTextCursor &c, bool in) {
+bool indent(QTextCursor &c, bool in, bool markdown) {
     static const QRegularExpression item(R"(^[ \t]*(?:>[ \t]?)*[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$))");
     QTextDocument *doc = c.document();
     const QTextBlock first = doc->findBlock(c.selectionStart());
     QTextBlock last = doc->findBlock(c.selectionEnd());
     if (last != first && c.selectionEnd() == last.position())
         last = last.previous();
-    if (in && !c.hasSelection() && !item.match(first.text()).hasMatch()) {
+    if (in && !c.hasSelection() && (!markdown || !item.match(first.text()).hasMatch())) {
         c.insertText(unit);
         return true;
     }
@@ -160,11 +161,20 @@ bool link(QTextCursor &c) {
 
 } // namespace
 
-SourceEdit::SourceEdit(QTextDocument *doc, const QVariantMap &colors) : QSyntaxHighlighter(doc) {
+SourceEdit::SourceEdit(QTextDocument *doc, const QVariantMap &colors, const QString &language)
+    : QSyntaxHighlighter(doc), m_language(language) {
     setColors(colors);
 }
 
+void SourceEdit::setLanguage(const QString &language) {
+    if (language == m_language)
+        return;
+    m_language = language;
+    refresh();
+}
+
 void SourceEdit::setColors(const QVariantMap &colors) {
+    m_colors = colors;
     const auto color = [&](const char *key) { return colors.value(key).value<QColor>(); };
     // Like codehighlight.cpp: theme muted is often too dark to read.
     QColor muted = color("foreground");
@@ -177,6 +187,10 @@ void SourceEdit::setColors(const QVariantMap &colors) {
     m_code.setForeground(color("green"));
     m_link = {};
     m_link.setForeground(color("blue"));
+    refresh();
+}
+
+void SourceEdit::refresh() {
     // Batch format changes, then finish layout on the GUI thread before Qt Quick paints.
     document()->setLayoutEnabled(false);
     rehighlight();
@@ -185,6 +199,17 @@ void SourceEdit::setColors(const QVariantMap &colors) {
 }
 
 void SourceEdit::highlightBlock(const QString &text) {
+    if (m_language != u"markdown") {
+        setCurrentBlockState(0);
+        // Same limit as highlightCode(): large documents stay plain.
+        if (document()->characterCount() <= 100000)
+            codeTokens(text, m_language, m_colors, [this](int start, int length, const QColor &ink) {
+                QTextCharFormat format;
+                format.setForeground(ink);
+                setFormat(start, length, format);
+            });
+        return;
+    }
     const int state = previousBlockState();
     const auto f = fence.match(text);
     if (state > 0) {
@@ -251,9 +276,9 @@ void SourceEdit::highlightBlock(const QString &text) {
         setFormat(m.capturedStart(), m.capturedLength(), m_code);
 }
 
-bool SourceEdit::key(QTextCursor &cursor, int key, int modifiers) {
+bool SourceEdit::key(QTextCursor &cursor, int key, int modifiers, bool markdown) {
     const auto mods = Qt::KeyboardModifiers(modifiers) & ~Qt::KeypadModifier;
-    if (mods == Qt::ControlModifier) {
+    if (markdown && mods == Qt::ControlModifier) {
         switch (key) {
         case Qt::Key_B: return wrap(cursor, QStringLiteral("**"));
         case Qt::Key_I: return wrap(cursor, QStringLiteral("*"));
@@ -263,10 +288,10 @@ bool SourceEdit::key(QTextCursor &cursor, int key, int modifiers) {
         return false;
     }
     if ((key == Qt::Key_Return || key == Qt::Key_Enter) && mods == Qt::NoModifier)
-        return newline(cursor);
+        return newline(cursor, markdown);
     if (key == Qt::Key_Tab && mods == Qt::NoModifier)
-        return indent(cursor, true);
+        return indent(cursor, true, markdown);
     if ((key == Qt::Key_Backtab || key == Qt::Key_Tab) && (mods == Qt::ShiftModifier || mods == Qt::NoModifier))
-        return indent(cursor, false);
+        return indent(cursor, false, markdown);
     return false;
 }

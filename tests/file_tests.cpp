@@ -105,6 +105,24 @@ private slots:
         QCOMPARE(read(file.path), QByteArray("caf\xE9\n"));
     }
 
+    void largeFileLimits() {
+        const auto line = QByteArray(1022, 'x') + "\r\n";
+        const auto original = line.repeated(SourceFile::maxBytes / line.size());
+        auto file = load("large.txt", original);
+        auto text = file.text();
+        text[0] = 'y';
+        QCOMPARE(file.save(text), QString());
+        QCOMPARE(read(file.path), "y" + original.mid(1));
+        QVERIFY(!file.save(text + "z").isEmpty());
+        QCOMPARE(read(file.path), file.bytes);
+        const auto lines = QString("12345678901234\r\n").repeated(149999);
+        QVERIFY(SourceFile::sizeError(lines.size(), lines).isEmpty());
+        QVERIFY(!SourceFile::sizeError(lines.size() + 1, lines + "\n").isEmpty());
+        const auto longLine = QString(65536, 'x');
+        QVERIFY(SourceFile::sizeError(lines.size() + longLine.size(), lines + longLine).isEmpty());
+        QVERIFY(!SourceFile::sizeError(lines.size() + longLine.size() + 1, lines + longLine + "x").isEmpty());
+    }
+
     void saveAsCreatesNewFile() {
         SourceFile file = load("src.md", "a\r\n");
         const QString original = file.path, target = dir.filePath("new.md");

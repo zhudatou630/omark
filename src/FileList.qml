@@ -145,7 +145,7 @@ ColumnLayout {
         Label {
             anchors.centerIn: parent
             visible: !list.count
-            text: filter.text ? qsTr("No matches") : qsTr("Drop a Markdown file here")
+            text: filter.text ? qsTr("No matches") : qsTr("Drop a text file here")
             color: Qt.alpha(theme.foreground, 0.7)
         }
     }
