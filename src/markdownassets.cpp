@@ -2,6 +2,8 @@
 #include "renderers.h"
 
 #include <md4c.h>
+#include <QBuffer>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -120,8 +122,23 @@ void scanMarkdown(Scan &scan) {
     }
 }
 
-void readImages(const QStringList &names, const QString &path, QHash<QString, QImage> &images,
-                qsizetype &budget, const QElapsedTimer &timer) {
+QImage drawingImage(const QByteArray &source, bool mermaid, const PreviewCache &previous, PreviewCache &cache,
+                    qsizetype &budget, bool local = false) {
+    const auto key = (local ? "file" : mermaid ? "mermaid" : "svg") + QCryptographicHash::hash(source, QCryptographicHash::Sha256);
+    auto image = previous.bitmaps.value(key);
+    if (image.isNull()) {
+        image = renderDrawing(source, mermaid);
+        if (local) image.setDevicePixelRatio(2);
+    }
+    if (image.isNull() || image.sizeInBytes() > budget) return {};
+    budget -= image.sizeInBytes();
+    cache.bitmaps.insert(key, image);
+    return image;
+}
+
+void readImages(const QStringList &names, const QString &path, MarkdownAssets &assets,
+                const PreviewCache &previous, qsizetype &budget, const QElapsedTimer &timer) {
+    auto &images = assets.images;
     const QDir root(QFileInfo(path).canonicalPath());
     for (const auto &name : names) {
         const QUrl url(name);
@@ -136,16 +153,24 @@ void readImages(const QStringList &names, const QString &path, QHash<QString, QI
         if (file.suffix().compare("svg", Qt::CaseInsensitive) == 0) {
             QFile svg(local);
             if (timer.elapsed() < 5000 && file.size() <= 1024 * 1024 && svg.open(QIODevice::ReadOnly)) {
-                auto image = renderDrawing(svg.read(1024 * 1024 + 1), false);
-                if (!image.isNull() && image.sizeInBytes() <= budget) {
-                    image.setDevicePixelRatio(2);
-                    budget -= image.sizeInBytes();
-                    images.insert(name, image);
-                }
+                auto image = drawingImage(svg.read(1024 * 1024 + 1), false, previous, assets.cache, budget, true);
+                if (!image.isNull()) images.insert(name, image);
             }
             continue;
         }
+        QBuffer buffer;
         QImageReader reader(local);
+        QByteArray key;
+        // Qt needs the filename to infer pixel density (e.g. photo@2x.png).
+        if (!QFileInfo(local).fileName().contains('@')) {
+            QFile input(local);
+            if (!input.open(QIODevice::ReadOnly)) continue;
+            buffer.setData(input.read(file.size() + 1));
+            if (input.error() != QFileDevice::NoError || buffer.size() != file.size()) continue;
+            key = QCryptographicHash::hash(buffer.data(), QCryptographicHash::Sha256);
+            buffer.open(QIODevice::ReadOnly);
+            reader.setDevice(&buffer);
+        }
         reader.setDecideFormatFromContent(true);
         const auto type = reader.format();
         if (type != "png" && type != "jpeg" && type != "webp" && type != "gif" && type != "bmp")
@@ -157,9 +182,11 @@ void readImages(const QStringList &names, const QString &path, QHash<QString, QI
         if (size != scaled)
             reader.setScaledSize(size.scaled(scaled, Qt::KeepAspectRatio));
         reader.setAutoTransform(true);
-        const auto image = reader.read();
+        auto image = previous.bitmaps.value(key);
+        if (image.isNull()) image = reader.read();
         if (image.isNull() || image.sizeInBytes() > budget)
             continue;
+        if (!key.isEmpty()) assets.cache.bitmaps.insert(key, image);
         budget -= image.sizeInBytes();
         images.insert(name, image);
         if (budget <= 0)
@@ -177,7 +204,7 @@ int frontmatterLength(const QString &source, QString *metadata) {
     return match.capturedLength();
 }
 
-MarkdownAssets prepareMarkdown(const QString &source, const QString &path) {
+MarkdownAssets prepareMarkdown(const QString &source, const QString &path, const PreviewCache &previous) {
     MarkdownAssets assets;
     assets.markdown = source;
     assets.markdown.remove(0, frontmatterLength(source, &assets.frontmatter));
@@ -187,13 +214,17 @@ MarkdownAssets prepareMarkdown(const QString &source, const QString &path) {
     QElapsedTimer timer;
     timer.start();
     qsizetype budget = 48 * 1024 * 1024;
-    if (!path.isEmpty())
-        readImages(scan.images, path, assets.images, budget, timer);
+    if (!path.isEmpty() && !scan.images.isEmpty())
+        readImages(scan.images, path, assets, previous, budget, timer);
     if (!scan.formulas.isEmpty()) {
         QList<QByteArray> unique;
         for (const auto &f : scan.formulas)
             if (!unique.contains(f.text)) unique.append(f.text);
-        const auto math = renderMath(unique);
+        const auto math = unique == previous.expressions ? previous.math : renderMath(unique);
+        if (math.size() == unique.size()) {
+            assets.cache.expressions = unique;
+            assets.cache.math = math;
+        }
         QByteArray preview;
         int offset = 0;
         for (const auto &f : scan.formulas) {
@@ -214,11 +245,8 @@ MarkdownAssets prepareMarkdown(const QString &source, const QString &path) {
     for (const auto &drawing : scan.drawings) {
         if (timer.elapsed() >= 5000 || budget <= 0)
             break;
-        auto image = renderDrawing(drawing.source, drawing.mermaid);
-        if (!image.isNull() && image.sizeInBytes() <= budget) {
-            budget -= image.sizeInBytes();
-            assets.drawings.insert(drawing.line, image);
-        }
+        auto image = drawingImage(drawing.source, drawing.mermaid, previous, assets.cache, budget);
+        if (!image.isNull()) assets.drawings.insert(drawing.line, image);
     }
     return assets;
 }

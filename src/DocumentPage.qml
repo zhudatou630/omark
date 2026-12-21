@@ -240,7 +240,7 @@ FocusScope {
             if (wasEditing && win.raw) { win.raw = false; changed = true }
             if (changed) win.display(false)
             if (!wasEditing) return
-            const pos = win.sourceView ? win.anchorPosition : backend.mapPosition(body.textDocument, win.anchorPosition, false)
+            const pos = win.sourceView || win.anchorPosition === 0 ? win.anchorPosition : backend.mapPosition(body.textDocument, win.anchorPosition, false)
             page.scrollTo(win.anchorPosition === 0 ? 0 : body.y + body.positionToRectangle(pos).y - win.anchorY)
             if (win.sourceView) win.revealColumn(pos)
             else page.contentX = 0
@@ -567,12 +567,13 @@ FocusScope {
             contentItem: ListView {
                 id: headings
                 clip: true
-                model: backend.outline
+                model: outline.visible ? backend.outline : []
                 ScrollBar.vertical: ScrollBar {}
                 function go(i: int) {
                     if (i < 0) return
+                    const pos = model[i].position
                     outline.close()
-                    page.jump(model[i].position)
+                    page.jump(pos)
                     page.forceActiveFocus()
                 }
                 Keys.onReturnPressed: go(currentIndex)
@@ -956,7 +957,7 @@ FocusScope {
             LayoutMirroring.enabled: win.rtl
             LayoutMirroring.childrenInherit: true
             Repeater {
-                model: [
+                model: !help.visible ? [] : [
                     ["Ctrl+N / Ctrl+O", qsTr("New") + " / " + qsTr("Open file")],
                     ["Ctrl+T / Ctrl+W", qsTr("New tab") + " / " + qsTr("Close tab")],
                     ["Ctrl+Tab / +Shift", qsTr("Next / previous tab")],

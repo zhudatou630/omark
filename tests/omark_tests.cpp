@@ -995,6 +995,31 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
+    void readingPositionsMatchRawText() {
+        TestPicker picker;
+        Backend backend(picker);
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nTextEdit {}", QUrl());
+        QScopedPointer<QObject> view(component.create());
+        QVERIFY2(view, qPrintable(component.errorString()));
+        auto *target = view->property("textDocument").value<QQuickTextDocument *>();
+        auto *doc = target->textDocument();
+        doc->setMarkdown(QString(120, 'a') + "\n\n| x | y |\n|---|---|\n| 中文 | 😀 |\n\nend");
+        const auto raw = doc->toRawText();
+        for (int pos = 0; pos <= raw.size(); ++pos) {
+            const int start = pos ? raw.lastIndexOf(QChar::ParagraphSeparator, pos - 1) + 1 : 0;
+            const auto mark = backend.anchor(target, pos);
+            QCOMPARE(mark["column"].toInt(), pos - start);
+            QCOMPARE(mark["key"].toString(), QString::number(qHash(QStringView(raw).mid(start, 96), 0), 16));
+            QCOMPARE(backend.locate(target, mark), pos);
+        }
+        doc->setPlainText("start\nend");
+        const auto mark = backend.anchor(target, 8);
+        doc->setPlainText("prefix\nstart\nend");
+        QCOMPARE(backend.locate(target, mark), 15);
+    }
+
     void markdownReadingDetails() {
         QTemporaryDir root;
         QVERIFY(QDir(root.path()).mkdir("docs"));
@@ -1034,6 +1059,51 @@ private slots:
         backend.render(target, true, Qt::gray, Qt::blue, theme.colors());
         QCOMPARE(doc->toPlainText().toUtf8(), text);
         QVERIFY(backend.codeBlocks().isEmpty());
+    }
+
+    void previewPreservesHighDpiImageSize() {
+        QTemporaryDir root;
+        const auto path = root.filePath("notes.md");
+        QVERIFY(write(path, ""));
+        QImage photo(20, 10, QImage::Format_RGB32);
+        photo.fill(Qt::cyan);
+        QVERIFY(photo.save(root.filePath("photo.png")));
+        QVERIFY(QFile::copy(root.filePath("photo.png"), root.filePath("photo@2x.png")));
+        const auto normal = prepareMarkdown("![photo](photo.png)", path);
+        const auto retina = prepareMarkdown("![photo](photo@2x.png)", path, normal.cache);
+        QCOMPARE(retina.images.value("photo@2x.png").deviceIndependentSize(), QSizeF(10, 5));
+        const auto back = prepareMarkdown("![photo](photo.png)", path, retina.cache);
+        QCOMPARE(back.images.value("photo.png").deviceIndependentSize(), QSizeF(20, 10));
+    }
+
+    void previewReusesOnlyUnchangedAssets() {
+        QTemporaryDir root;
+        const auto path = root.filePath("notes.md");
+        const auto image = root.filePath("photo.png");
+        QImage photo(20, 10, QImage::Format_RGB32);
+        photo.fill(Qt::cyan);
+        QVERIFY(photo.save(image));
+        const QString text = "![photo](photo.png)\n\n$x$\n\n```svg\n"
+                             "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>"
+                             "<rect width='40' height='20' fill='red'/></svg>\n```\n";
+        QVERIFY(write(path, text.toUtf8()));
+        const auto first = prepareMarkdown(text, path);
+        const auto next = prepareMarkdown("new paragraph\n\n" + text, path, first.cache);
+        QVERIFY(!first.images.value("photo.png").isNull());
+        QCOMPARE(next.images.value("photo.png").cacheKey(), first.images.value("photo.png").cacheKey());
+        QVERIFY(!first.drawings.value(0).isNull());
+        QCOMPARE(next.drawings.value(0).cacheKey(), first.drawings.value(0).cacheKey());
+        if (!first.cache.math.isEmpty())
+            QCOMPARE(next.cache.math.value("x").cacheKey(), first.cache.math.value("x").cacheKey());
+
+        photo.fill(Qt::blue);
+        QVERIFY(photo.save(image));
+        const auto changed = prepareMarkdown(QString(text).replace("red", "blue").replace("$x$", "$y$"), path, next.cache);
+        QCOMPARE(changed.images.value("photo.png").pixelColor(0, 0), QColor(Qt::blue));
+        QCOMPARE(changed.drawings.value(0).pixelColor(0, 0), QColor(Qt::blue));
+        QVERIFY(!changed.cache.math.contains("x"));
+        QVERIFY(QFile::remove(image));
+        QVERIFY(!prepareMarkdown("![photo](photo.png)", path, changed.cache).images.contains("photo.png"));
     }
 
     void richDocuments() {

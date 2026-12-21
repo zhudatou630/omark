@@ -437,7 +437,7 @@ void Backend::preparePreview() {
         emit previewChanged();
         emit previewReady(true);
     });
-    job->setFuture(QtConcurrent::run(prepareMarkdown, source, m_file.path));
+    job->setFuture(QtConcurrent::run(prepareMarkdown, source, m_file.path, m_assets.cache));
 }
 
 int Backend::headingPosition(const QString &fragment) const {

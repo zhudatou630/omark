@@ -89,6 +89,7 @@ private slots:
         library.visit(a);
         library.visit(b);
         library.toggle(b, false);
+        library.toggle(a, true); // A folder favorite alone cannot retain a file position.
         library.remember(a, anchor);
         library.remember(b, anchor);
         QCOMPARE(Library(state("positions.json")).position(a)["line"].toInt(), 42);

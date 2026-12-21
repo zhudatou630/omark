@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QLockFile>
 #include <QSaveFile>
@@ -34,9 +35,14 @@ int favoriteIndex(const QJsonArray &favorites, const QString &path) {
 void prunePositions(QJsonObject &state) {
     const QJsonArray recent = state.value("recent").toArray(), favorites = state.value("favorites").toArray();
     QJsonObject positions = state.value("positions").toObject();
+    QHash<QString, bool> favoriteFiles;
+    if (!positions.isEmpty()) {
+        for (const QJsonValue &fav : favorites)
+            favoriteFiles.tryEmplace(fav["path"].toString(), !fav["folder"].toBool());
+    }
     for (auto it = positions.begin(); it != positions.end();) {
-        const int fav = favoriteIndex(favorites, it.key());
-        const bool kept = recent.contains(it.key()) || (fav >= 0 && !favorites[fav]["folder"].toBool());
+        const auto path = it.key();
+        const bool kept = recent.contains(path) || favoriteFiles.value(path);
         it = kept ? std::next(it) : positions.erase(it);
     }
     state["positions"] = positions;
