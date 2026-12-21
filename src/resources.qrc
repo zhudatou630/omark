@@ -11,6 +11,7 @@
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/zh.json">i18n/zh.json</file>
         <file>IconButton.qml</file>
+        <file>MenuEntry.qml</file>
         <file>Panel.qml</file>
         <file>PrimaryButton.qml</file>
     </qresource>

@@ -14,8 +14,8 @@ Popup {
     height: Math.min(implicitHeight, maxHeight)
     modal: true
     focus: true
-    padding: 20
-    font.pixelSize: theme.textSize + 1
+    padding: 16
+    font.pixelSize: theme.textSize
     Overlay.modal: Rectangle { color: "#60000000" }
     background: Rectangle {
         color: theme.background

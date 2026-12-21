@@ -767,7 +767,10 @@ class OmarkTests : public QObject {
     }
 
 private slots:
-    void initTestCase() { QQuickStyle::setStyle("Material"); }
+    void initTestCase() {
+        qputenv("QT_QUICK_CONTROLS_MATERIAL_VARIANT", "Dense");
+        QQuickStyle::setStyle("Material");
+    }
 
     void loadOnlyLocalText() {
         QTemporaryDir dir;

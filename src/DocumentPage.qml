@@ -514,7 +514,8 @@ FocusScope {
                     if (!menu) menu = moreMenu.createObject(moreButton)
                     menu.open()
                 }
-                component OverflowItem: MenuItem {
+                component OverflowItem: MenuEntry {
+                    splitShortcut: true
                     height: visible ? implicitHeight : 0
                     enabled: visible && (action ? action.enabled : !backend.busy)
                 }
@@ -530,7 +531,8 @@ FocusScope {
                         }
                         y: moreButton.height
                         x: moreButton.width - width
-                        width: Math.min(win.width - 20, Math.max(260, implicitWidth))
+                        width: Math.min(win.width - 20, Math.max(220, implicitWidth))
+                        font.pixelSize: theme.textSize
                         background: Rectangle { color: theme.background; border.color: theme.colors.selection; radius: theme.radius }
                         // Stays below the bar in short windows; the Material list scrolls past this height.
                         height: Math.min(implicitHeight, win.height - bar.height - 8)
@@ -539,7 +541,7 @@ FocusScope {
                         // Only while shown, so other tabs' menus do not rebuild as tabs open.
                         Instantiator {
                             model: more.visible && bar.compact && tabs.count > 1 ? tabs.pages : []
-                            delegate: MenuItem {
+                            delegate: MenuEntry {
                                 required property var modelData
                                 text: modelData.loaded ? modelData.caption : modelData.starting ? qsTr("Opening…") : qsTr("Home")
                                 font.bold: modelData === tabs.current
@@ -633,14 +635,36 @@ FocusScope {
             }
             TextField {
                 id: query
-                Material.containerStyle: Material.Filled
                 objectName: "query"
                 Layout.fillWidth: true
                 Layout.minimumWidth: 60
-                Layout.preferredHeight: bar.height - 8
-                placeholderText: qsTr("Find in document")
-                Accessible.name: placeholderText
-                Material.roundedScale: theme.radius
+                Layout.preferredHeight: bar.height - 10
+                leftPadding: 10
+                rightPadding: 10
+                topPadding: 0
+                bottomPadding: 0
+                verticalAlignment: TextInput.AlignVCenter
+                font.pixelSize: theme.textSize + 1
+                // Avoid Material's floating placeholder, which sits on the top border of a compact box.
+                readonly property string hint: qsTr("Find in document")
+                Accessible.name: hint
+                Label {
+                    x: query.leftPadding
+                    width: query.width - query.leftPadding - query.rightPadding
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: !query.text && !query.inputMethodComposing
+                    text: query.hint
+                    font: query.font
+                    color: Qt.alpha(theme.foreground, 0.75)
+                    elide: Text.ElideRight
+                    Accessible.ignored: true
+                }
+                background: Rectangle {
+                    color: win.surface
+                    border.color: query.activeFocus ? theme.accent : theme.colors.selection
+                    border.width: 1
+                    radius: theme.radius
+                }
                 onTextEdited: search.refresh()
                 Keys.onEscapePressed: search.close()
                 Keys.onReturnPressed: event => search.step(event.modifiers & Qt.ShiftModifier ? -1 : 1)
@@ -676,9 +700,9 @@ FocusScope {
             objectName: "outline"
             x: 10
             y: bar.height
-            width: Math.min(320, win.width - 20)
-            height: Math.min(win.height - bar.height - 12, headings.contentHeight + 16)
-            padding: 8
+            width: Math.min(280, win.width - 20)
+            height: Math.min(win.height - bar.height - 12, headings.contentHeight + 2 * padding)
+            padding: 6
             focus: true
             background: Rectangle { color: theme.background; border.color: theme.colors.selection; radius: theme.radius }
             onOpened: {
@@ -708,13 +732,17 @@ FocusScope {
                     required property var modelData
                     required property int index
                     width: ListView.view.width
-                    height: Math.max(34, theme.textSize + 18)
-                    leftPadding: 8 + (modelData.level - 1) * 13
+                    height: Math.max(28, theme.textSize + 12)
+                    topPadding: 0
+                    bottomPadding: 0
+                    leftPadding: 8 + (modelData.level - 1) * 12
+                    rightPadding: 8
                     highlighted: ListView.isCurrentItem
                     Accessible.name: modelData.title
                     contentItem: Label {
                         textFormat: Text.PlainText
                         text: entry.modelData.title
+                        font.pixelSize: theme.textSize
                         elide: Text.ElideRight
                         verticalAlignment: Text.AlignVCenter
                         font.bold: entry.modelData.level <= 2
@@ -1045,8 +1073,17 @@ FocusScope {
     Panel {
         id: quick
         objectName: "quickOpen"
-        implicitWidth: 640
-        implicitHeight: 480
+        implicitWidth: 540
+        // Size from the unfiltered list so typing a filter never makes the popup jump.
+        readonly property int sectionCount: (library.entries.some(e => e.favorite) ? 1 : 0)
+                                          + (library.entries.some(e => !e.favorite) ? 1 : 0)
+        readonly property bool narrowList: Math.min(implicitWidth, maxWidth) - 2 * padding - 10 < 440
+        readonly property real rowHeight: narrowList
+            ? Math.max(40, (theme.textSize + 1) * 1.45 + Math.max(10, theme.textSize - 1) * 1.45 + 10)
+            : Math.max(40, theme.textSize + 24)
+        implicitHeight: Math.min(420, Math.max(190, 2 * padding + Math.max(34, theme.textSize + 18) + 6
+                                               + sectionCount * Math.max(28, theme.textSize + 12)
+                                               + library.entries.length * rowHeight + 12))
         padding: 12
         contentItem: Loader {
             id: recent
@@ -1063,9 +1100,9 @@ FocusScope {
     Panel {
         id: unsaved
         objectName: "unsaved"
-        padding: 12
+        padding: 14
         // Leave room for the title, filename and up to three rows of actions.
-        font.pixelSize: Math.max(1, Math.min(theme.textSize + 1, Math.floor(maxHeight / 10)))
+        font.pixelSize: Math.max(1, Math.min(theme.textSize, Math.floor(maxHeight / 10)))
         property var action
         property var continuation: null
         // Focus starts on Save, never Discard: a stray key press can't throw edits away; Esc cancels.
@@ -1076,7 +1113,7 @@ FocusScope {
             if (next) next()
         }
         contentItem: ColumnLayout {
-            spacing: 8
+            spacing: 6
             Label { Layout.fillWidth: true; text: qsTr("Save changes?"); font.bold: true; wrapMode: Text.Wrap }
             Label {
                 Layout.fillWidth: true
@@ -1086,8 +1123,8 @@ FocusScope {
             }
             GridLayout {
                 Layout.alignment: Qt.AlignRight
-                Layout.topMargin: 8
-                columnSpacing: 8
+                Layout.topMargin: 6
+                columnSpacing: 6
                 rowSpacing: 4
                 readonly property real pairWidth: cancel.implicitWidth + discard.implicitWidth + columnSpacing
                 readonly property real room: unsaved.maxWidth - unsaved.leftPadding - unsaved.rightPadding
@@ -1195,7 +1232,7 @@ FocusScope {
                                             ...g[1].map(row => [{text: row[0], key: true}, {text: row[1]}])), [])
         contentItem: ScrollView {
             id: helpScroll
-            implicitWidth: Math.max(360, helpKeys.implicitWidth)
+            implicitWidth: Math.max(320, helpKeys.implicitWidth)
             implicitHeight: helpKeys.implicitHeight
             contentWidth: availableWidth
             focus: true
@@ -1206,15 +1243,15 @@ FocusScope {
                 width: helpScroll.availableWidth
                 // Narrow windows stack each description under its keys.
                 columns: help.maxWidth - 2 * help.padding >= 28 * help.font.pixelSize ? 2 : 1
-                columnSpacing: 24
-                rowSpacing: 6
+                columnSpacing: 20
+                rowSpacing: 4
                 Repeater {
                     model: help.rows
                     delegate: Label {
                         required property var modelData
                         required property int index
                         Layout.columnSpan: modelData.head ? helpKeys.columns : 1
-                        Layout.topMargin: modelData.head && index > 0 ? 10 : 0
+                        Layout.topMargin: modelData.head && index > 0 ? 8 : 0
                         Layout.leftMargin: helpKeys.columns === 1 && !modelData.head && !modelData.key ? 16 : 0
                         Layout.fillWidth: !modelData.key || helpKeys.columns === 1
                         text: modelData.text

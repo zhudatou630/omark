@@ -97,11 +97,12 @@ ApplicationWindow {
     Menu {
         id: appearance
         objectName: "appearanceMenu"
-        width: Math.min(tabs.width - 20, Math.max(188, implicitWidth))
+        width: Math.min(tabs.width - 20, Math.max(156, implicitWidth))
+        font.pixelSize: theme.textSize
         background: Rectangle { color: theme.background; border.color: theme.colors.selection; radius: theme.radius }
         Repeater {
             model: tabs.modes
-            delegate: MenuItem {
+            delegate: MenuEntry {
                 required property string modelData
                 text: tabs.appearances[modelData]
                 checkable: true

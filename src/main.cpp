@@ -34,6 +34,7 @@ int main(int argc, char *argv[]) {
     app.setDesktopFileName("omark");
     app.setWindowIcon(QIcon::fromTheme("omark", QIcon(":/omark.svg")));
 
+    qputenv("QT_QUICK_CONTROLS_MATERIAL_VARIANT", "Dense");
     QQuickStyle::setStyle("Material");
 
     // Installed before anything is translated, and every qsTr() binding is
