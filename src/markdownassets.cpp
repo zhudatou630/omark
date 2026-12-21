@@ -9,7 +9,10 @@
 #include <QFile>
 #include <QImageReader>
 #include <QRegularExpression>
+#include <QSemaphore>
 #include <QTextDocument>
+#include <QThreadPool>
+#include <QtConcurrentRun>
 
 namespace {
 struct Formula {
@@ -122,18 +125,85 @@ void scanMarkdown(Scan &scan) {
     }
 }
 
-QImage drawingImage(const QByteArray &source, bool mermaid, const PreviewCache &previous, PreviewCache &cache,
-                    qsizetype &budget, bool local = false) {
-    const auto key = (local ? "file" : mermaid ? "mermaid" : "svg") + QCryptographicHash::hash(source, QCryptographicHash::Sha256);
-    auto image = previous.bitmaps.value(key);
-    if (image.isNull()) {
-        image = renderDrawing(source, mermaid);
-        if (local) image.setDevicePixelRatio(2);
-    }
+QByteArray drawingKey(const QByteArray &source, bool mermaid, bool local = false) {
+    return (local ? "file" : mermaid ? "mermaid" : "svg") + QCryptographicHash::hash(source, QCryptographicHash::Sha256);
+}
+
+// The image if it fits the remaining budget, which it then uses.
+QImage keep(const QImage &image, const QByteArray &key, PreviewCache &cache, qsizetype &budget) {
     if (image.isNull() || image.sizeInBytes() > budget) return {};
     budget -= image.sizeInBytes();
     cache.bitmaps.insert(key, image);
     return image;
+}
+
+// Shared across tabs and both fenced/local drawings so even QFuture task stealing
+// cannot exceed the process-wide concurrency cap.
+int maxDrawingWorkers() {
+    static const int limit = qBound(1, QThread::idealThreadCount(), 4);
+    return limit;
+}
+
+QSemaphore &drawingPermits() {
+    static QSemaphore permits(maxDrawingWorkers());
+    return permits;
+}
+
+QThreadPool &drawingPool() {
+    static QThreadPool pool;
+    static const int init = [] {
+        pool.setMaxThreadCount(maxDrawingWorkers());
+        return 0;
+    }();
+    Q_UNUSED(init);
+    return pool;
+}
+
+QImage renderDrawingBounded(const QByteArray &source, bool mermaid, const QElapsedTimer &timer) {
+    const qint64 remaining = 5000 - timer.elapsed();
+    if (remaining <= 0) return {};
+    auto &permits = drawingPermits();
+    if (!permits.tryAcquire(1, int(remaining))) return {};
+    QSemaphoreReleaser release(permits);
+    if (timer.elapsed() >= 5000) return {};
+    return renderDrawing(source, mermaid);
+}
+
+QImage localSvg(const QByteArray &source, const PreviewCache &previous, PreviewCache &cache,
+                qsizetype &budget, const QElapsedTimer &timer) {
+    const auto key = drawingKey(source, false, true);
+    auto image = previous.bitmaps.value(key);
+    if (image.isNull()) {
+        image = renderDrawingBounded(source, false, timer);
+        image.setDevicePixelRatio(2);
+    }
+    return keep(image, key, cache, budget);
+}
+
+// Renders a few uncached drawings at once, but takes them in document order within the same budgets.
+void readDrawings(const QList<Drawing> &drawings, MarkdownAssets &assets, const PreviewCache &previous,
+                  qsizetype &budget, const QElapsedTimer &timer) {
+    auto &pool = drawingPool();
+    struct Job { QByteArray key; QImage cached; QFuture<QImage> future; };
+    for (qsizetype next = 0; next < drawings.size() && timer.elapsed() < 5000 && budget > 0;) {
+        const auto first = next;
+        QList<Job> jobs;
+        for (int fresh = 0; next < drawings.size() && fresh < maxDrawingWorkers(); ++next) {
+            const auto &drawing = drawings[next];
+            Job job{drawingKey(drawing.source, drawing.mermaid), {}, {}};
+            job.cached = previous.bitmaps.value(job.key);
+            if (job.cached.isNull()) {
+                job.future = QtConcurrent::run(&pool, renderDrawingBounded, drawing.source, drawing.mermaid, timer);
+                ++fresh;
+            }
+            jobs.append(job);
+        }
+        for (qsizetype i = 0; i < jobs.size(); ++i) {
+            auto &job = jobs[i];
+            const auto image = keep(job.cached.isNull() ? job.future.result() : job.cached, job.key, assets.cache, budget);
+            if (!image.isNull()) assets.drawings.insert(drawings[first + i].line, image);
+        }
+    }
 }
 
 void readImages(const QStringList &names, const QString &path, MarkdownAssets &assets,
@@ -153,7 +223,7 @@ void readImages(const QStringList &names, const QString &path, MarkdownAssets &a
         if (file.suffix().compare("svg", Qt::CaseInsensitive) == 0) {
             QFile svg(local);
             if (timer.elapsed() < 5000 && file.size() <= 1024 * 1024 && svg.open(QIODevice::ReadOnly)) {
-                auto image = drawingImage(svg.read(1024 * 1024 + 1), false, previous, assets.cache, budget, true);
+                auto image = localSvg(svg.read(1024 * 1024 + 1), previous, assets.cache, budget, timer);
                 if (!image.isNull()) images.insert(name, image);
             }
             continue;
@@ -218,13 +288,14 @@ MarkdownAssets prepareMarkdown(const QString &source, const QString &path, const
         readImages(scan.images, path, assets, previous, budget, timer);
     if (!scan.formulas.isEmpty()) {
         QList<QByteArray> unique;
-        for (const auto &f : scan.formulas)
-            if (!unique.contains(f.text)) unique.append(f.text);
-        const auto math = unique == previous.expressions ? previous.math : renderMath(unique);
-        if (math.size() == unique.size()) {
-            assets.cache.expressions = unique;
-            assets.cache.math = math;
+        QSet<QByteArray> seen;
+        for (const auto &f : scan.formulas) {
+            if (seen.contains(f.text)) continue;
+            seen.insert(f.text);
+            unique.append(f.text);
         }
+        const auto math = renderMath(unique, previous.math);
+        assets.cache.math = math;
         QByteArray preview;
         int offset = 0;
         for (const auto &f : scan.formulas) {
@@ -242,11 +313,7 @@ MarkdownAssets prepareMarkdown(const QString &source, const QString &path, const
         preview += bytes.mid(offset);
         assets.markdown = QString::fromUtf8(preview);
     }
-    for (const auto &drawing : scan.drawings) {
-        if (timer.elapsed() >= 5000 || budget <= 0)
-            break;
-        auto image = drawingImage(drawing.source, drawing.mermaid, previous, assets.cache, budget);
-        if (!image.isNull()) assets.drawings.insert(drawing.line, image);
-    }
+    if (!scan.drawings.isEmpty())
+        readDrawings(scan.drawings, assets, previous, budget, timer);
     return assets;
 }

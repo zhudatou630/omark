@@ -29,8 +29,6 @@ class Backend : public QObject {
     Q_PROPERTY(bool empty READ empty NOTIFY previewChanged)
     Q_PROPERTY(bool longLines READ longLines NOTIFY previewChanged)
     Q_PROPERTY(QVariantList outline READ outline NOTIFY indexed)
-    Q_PROPERTY(QVariantList quotes READ quotes NOTIFY indexed)
-    Q_PROPERTY(QVariantList codeBlocks READ codeBlocks NOTIFY indexed)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
 
 public:
@@ -41,14 +39,13 @@ public:
     QString path() const { return m_file.path; }
     bool markdown() const;
     bool largeMarkdown() const;
-    bool longLines() const;
+    bool longLines() const { return m_longLines; }
     QString diskNotice() const { return m_diskNotice; }
     bool empty() const { return m_source.isEmpty(); }
     QString source() const { return m_source; }
     QImage preview(int index) const { return m_previews.value(index); }
     const QVariantList &outline() const { return m_outline; }
-    const QVariantList &quotes() const { return m_quotes; }
-    const QVariantList &codeBlocks() const { return m_codeBlocks; }
+    QVariantList codeBlocks() const;
     bool busy() const { return m_busy || m_picking; }
 
     Q_INVOKABLE void choose(const QString &folder = {});
@@ -60,7 +57,7 @@ public:
     Q_INVOKABLE void newFile();
     Q_INVOKABLE void save(bool saveAs);
     Q_INVOKABLE QString editorText() const;
-    Q_INVOKABLE bool attach(QQuickTextDocument *target, const QVariantMap &colors);
+    Q_INVOKABLE bool attachEditor(QQuickTextDocument *target, const QVariantMap &colors);
     Q_INVOKABLE void recolor(const QVariantMap &colors);
     Q_INVOKABLE QString cursorLocation(int position) const;
     Q_INVOKABLE QPoint editKey(int position, int start, int end, int key, int modifiers);
@@ -72,6 +69,8 @@ public:
     Q_INVOKABLE int headingPosition(const QString &fragment) const;
     Q_INVOKABLE QList<int> matches(QQuickTextDocument *target, const QString &query) const;
     Q_INVOKABLE void copyCode(QQuickTextDocument *target, int position) const;
+    // Quote bars, code boxes and code headers between top and bottom, in the document's coordinates.
+    Q_INVOKABLE QVariantMap overlays(QQuickTextDocument *target, qreal top, qreal bottom);
     Q_INVOKABLE void render(QQuickTextDocument *target, bool raw, QColor surface, QColor link, const QVariantMap &colors);
 
 signals:
@@ -95,6 +94,9 @@ signals:
     void failed(const QString &reason);
 
 private:
+    struct TextRange { int start, end; };
+    struct CodeRange { int start, end; QString language, drawingSource; };
+    struct Span { qreal top, bottom; };
     void indexDocument(QTextDocument *doc);
     QTextImageFormat previewFormat(QTextDocument *doc, const QImage &image, QTextImageFormat format = {});
     void setPicking(bool picking);
@@ -121,8 +123,12 @@ private:
     QList<QImage> m_previews;
     QHash<QString, int> m_anchors;
     QVariantList m_outline;
-    QVariantList m_quotes;
-    QVariantList m_codeBlocks;
+    QList<TextRange> m_quotes;
+    QList<CodeRange> m_codeRanges;
+    QList<Span> m_quoteSpans;
+    QList<Span> m_codeSpans;
+    QSizeF m_spanSize; // The layout the spans belong to.
+    bool m_longLines = false;
     FilePicker &m_picker;
     QString m_name;
     QString m_source;

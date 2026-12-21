@@ -53,41 +53,70 @@ QByteArray read(const QString &path) {
 }
 } // namespace
 
-QHash<QByteArray, QImage> renderMath(const QList<QByteArray> &expressions) {
+QHash<QByteArray, QImage> renderMath(const QList<QByteArray> &expressions, const QHash<QByteArray, QImage> &cached) {
     QHash<QByteArray, QImage> result;
     if (expressions.isEmpty())
         return result;
-    QTemporaryDir dir;
-    if (!dir.isValid())
-        return result;
-    QFile batch(dir.filePath("input"));
-    if (!batch.open(QIODevice::WriteOnly))
-        return result;
-    for (int i = 0; i < expressions.size(); ++i) {
-        // The helper interprets separate lines as filenames and options. Never accept either from Markdown.
-        const auto &formula = expressions[i];
-        if (formula.contains('\n') || formula.contains('\r') || formula.size() > 4096)
-            return {};
-        batch.write(QByteArray::number(i) + ".png\n$" + formula + "$\n---\n");
+    QHash<QByteArray, int> missingIndex;
+    QList<QByteArray> missing;
+    for (const auto &formula : expressions) {
+        if (!cached.contains(formula) && !missingIndex.contains(formula)) {
+            missingIndex.insert(formula, int(missing.size()));
+            missing.append(formula);
+        }
     }
-    batch.close();
-    if (batch.error() != QFileDevice::NoError || !run(dir, {"/tools/jkqtmathtext_render", "--inputfile", "input",
-        "--outputdir", "/tmp", "--font", "+XITS", "--fontsize", "30", "--sizeincrease", "3", "--background", "transparent"}))
-        return result;
-    // JKQT produces a partial PNG and exits successfully even on parse errors.
-    const auto errors = read(dir.filePath("errors"));
-    int budget = 8000000;
-    for (int i = 0; i < expressions.size(); ++i) {
-        if (errors.contains("$" + expressions[i] + "$"))
+    QTemporaryDir dir;
+    QByteArray errors;
+    bool rendered = false;
+    if (!missing.isEmpty() && dir.isValid()) {
+        QFile batch(dir.filePath("input"));
+        if (batch.open(QIODevice::WriteOnly)) {
+            bool valid = true;
+            for (int i = 0; i < missing.size(); ++i) {
+                // The helper interprets separate lines as filenames and options. Never accept either from Markdown.
+                const auto &formula = missing[i];
+                if (formula.contains('\n') || formula.contains('\r') || formula.size() > 4096) {
+                    valid = false;
+                    break;
+                }
+                batch.write(QByteArray::number(i) + ".png\n$" + formula + "$\n---\n");
+            }
+            batch.close();
+            if (valid && batch.error() == QFileDevice::NoError
+                && run(dir, {"/tools/jkqtmathtext_render", "--inputfile", "input",
+                             "--outputdir", "/tmp", "--font", "+XITS", "--fontsize", "30",
+                             "--sizeincrease", "3", "--background", "transparent"})) {
+                rendered = true;
+                // JKQT produces a partial PNG and exits successfully even on parse errors.
+                errors = read(dir.filePath("errors"));
+            }
+        }
+    }
+    // Enforce one pixel budget in document order across cached and freshly rendered formulas alike.
+    qint64 budget = 8000000;
+    for (const auto &formula : expressions) {
+        if (result.contains(formula))
             continue;
-        QImageReader reader(dir.filePath(QString::number(i) + ".png"), "png");
+        if (const auto it = cached.constFind(formula); it != cached.cend()) {
+            const auto &image = it.value();
+            const qint64 pixels = qint64(image.width()) * image.height();
+            if (!image.isNull() && pixels <= budget) {
+                budget -= pixels;
+                result.insert(formula, image);
+            }
+            continue;
+        }
+        if (!rendered || errors.contains("$" + formula + "$"))
+            continue;
+        QImageReader reader(dir.filePath(QString::number(missingIndex.value(formula)) + ".png"), "png");
         const auto size = reader.size();
-        if (size.isEmpty() || qint64(size.width()) * size.height() > budget)
+        const qint64 pixels = qint64(size.width()) * size.height();
+        if (size.isEmpty() || pixels > budget)
             continue;
         auto image = reader.read();
         if (!image.isNull()) {
-            budget -= image.width() * image.height();
-            result.insert(expressions[i], image);
+            budget -= pixels;
+            result.insert(formula, image);
         }
     }
     return result;

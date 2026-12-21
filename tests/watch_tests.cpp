@@ -46,9 +46,8 @@ class WatchTests : public QObject {
         component.setData("import QtQuick\nTextEdit {}", {});
         auto *item = component.create();
         item->setParent(&backend);
-        item->setProperty("text", backend.editorText());
         auto *target = item->property("textDocument").value<QQuickTextDocument *>();
-        if (!backend.attach(target, {})) qFatal("not attached");
+        if (!backend.attachEditor(target, {})) qFatal("not attached");
         return target->textDocument();
     }
 
@@ -65,12 +64,28 @@ private slots:
     void unchangedCrlfSkipsPreview() {
         FakePicker picker;
         Backend backend(picker);
-        open(backend, "crlf.md", "one\r\ntwo\r\n");
+        open(backend, "crlf.md", "\xEF\xBB\xBF" "one\r\ntwo\r\n");
         edit(backend);
+        QVERIFY(!backend.modified());
         QSignalSpy ready(&backend, &Backend::previewReady);
         backend.preparePreview();
         QCOMPARE(ready.count(), 1);
         QCOMPARE(ready.first().first().toBool(), false);
+    }
+
+    void attachEditorRejectsParagraphSeparator() {
+        FakePicker picker;
+        Backend backend(picker);
+        const QByteArray bytes = "before\xE2\x80\xA9" "after\n"; // UTF-8 U+2029
+        const auto path = open(backend, "ps.md", bytes);
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nTextEdit {}", {});
+        QScopedPointer<QObject> item(component.create());
+        auto *target = item->property("textDocument").value<QQuickTextDocument *>();
+        QSignalSpy failed(&backend, &Backend::failed);
+        QVERIFY(!backend.attachEditor(target, {}));
+        QCOMPARE(failed.count(), 1);
+        QCOMPARE(read(path), bytes);
     }
 
     void undoRestoresLargeMarkdownMode() {

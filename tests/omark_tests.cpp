@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QStyleHints>
 #include <QFile>
+#include <QFuture>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -16,7 +17,12 @@
 #include <QTemporaryDir>
 #include <QTextBlock>
 #include <QTextTable>
+#include <QThread>
+#include <QtConcurrentRun>
 #include <QtTest>
+#include <atomic>
+#include <thread>
+#include <unistd.h>
 
 #include "documents.h"
 #include "library.h"
@@ -1080,6 +1086,80 @@ private slots:
         QVERIFY(!prepareMarkdown("![photo](photo.png)", path, changed.cache).images.contains("photo.png"));
     }
 
+    void drawingsKeepDocumentOrder() {
+        // Uncached drawings render a few at a time; each must land on its own fence.
+        const QStringList colors{"red", "lime", "blue", "yellow", "cyan", "magenta"};
+        QString text;
+        for (const auto &color : colors)
+            text += "~~~svg\n<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>"
+                    "<rect width='40' height='20' fill='" + color + "'/></svg>\n~~~\n\n";
+        const auto first = prepareMarkdown(text, {});
+        QCOMPARE(first.drawings.size(), colors.size());
+        for (int i = 0; i < colors.size(); ++i)
+            QCOMPARE(first.drawings.value(i).pixelColor(0, 0), QColor(colors[i]));
+        const auto next = prepareMarkdown(QString(text).replace("blue", "black"), {}, first.cache);
+        QCOMPARE(next.drawings.value(0).cacheKey(), first.drawings.value(0).cacheKey());
+        QCOMPARE(next.drawings.value(2).pixelColor(0, 0), QColor("black"));
+
+        // Four 2048x1800 RGBA drawings exceed the 48 MiB budget: the 4th drops, a later small one still fits.
+        QString budgeted;
+        for (int i = 0; i < 4; ++i)
+            budgeted += "~~~svg\n<svg xmlns='http://www.w3.org/2000/svg' width='1024' height='900'>"
+                        "<rect width='1024' height='900' fill='" + colors[i] + "'/></svg>\n~~~\n\n";
+        budgeted += "~~~svg\n<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>"
+                    "<rect width='40' height='20' fill='white'/></svg>\n~~~\n\n";
+        const auto capped = prepareMarkdown(budgeted, {});
+        qsizetype totalBytes = 0;
+        for (const auto &img : capped.drawings)
+            totalBytes += img.sizeInBytes();
+        QVERIFY(totalBytes > 0 && totalBytes <= 48 * 1024 * 1024);
+        QVERIFY(capped.drawings.contains(0) && capped.drawings.contains(1) && capped.drawings.contains(2));
+        QVERIFY(!capped.drawings.contains(3));
+        QVERIFY(capped.drawings.contains(4));
+
+        // Multiple documents opening at once still obey the single process-wide concurrency cap.
+        const int limit = qBound(1, QThread::idealThreadCount(), 4);
+        std::atomic<bool> done{false};
+        std::atomic<int> peak{0};
+        const QByteArray self = QByteArray::number(qint64(::getpid()));
+        std::thread monitor([&] {
+            while (!done.load(std::memory_order_relaxed)) {
+                int active = 0;
+                for (const auto &entry : QDir("/proc").entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+                    if (!entry[0].isDigit()) continue;
+                    QFile stat("/proc/" + entry + "/stat");
+                    if (!stat.open(QIODevice::ReadOnly)) continue;
+                    const auto line = stat.readAll();
+                    const int lparen = int(line.indexOf('(')), rparen = int(line.lastIndexOf(')'));
+                    if (lparen < 0 || rparen <= lparen) continue;
+                    if (line.mid(lparen + 1, rparen - lparen - 1) != "bwrap") continue;
+                    const auto fields = line.mid(rparen + 2).split(' ');
+                    if (fields.size() >= 2 && fields[1] == self) ++active;
+                }
+                int prev = peak.load(std::memory_order_relaxed);
+                while (active > prev && !peak.compare_exchange_weak(prev, active)) {}
+                QThread::msleep(2);
+            }
+        });
+        QList<QFuture<MarkdownAssets>> docs;
+        for (int d = 0; d < 4; ++d) {
+            QString doc;
+            for (int i = 0; i < 4; ++i)
+                doc += QString("~~~svg\n<svg xmlns='http://www.w3.org/2000/svg' width='640' height='360'>"
+                               "<rect width='640' height='360' fill='%1' opacity='0.%2'/></svg>\n~~~\n\n")
+                           .arg(colors[(d + i) % colors.size()]).arg(d + 5);
+            docs.append(QtConcurrent::run([doc] { return prepareMarkdown(doc, {}); }));
+        }
+        QList<qsizetype> counts;
+        for (auto &f : docs)
+            counts.append(f.result().drawings.size());
+        done.store(true, std::memory_order_relaxed);
+        monitor.join();
+        for (const qsizetype count : counts)
+            QCOMPARE(count, 4);
+        QVERIFY2(peak.load() <= limit, qPrintable(QString("peak bwrap=%1 limit=%2").arg(peak.load()).arg(limit)));
+    }
+
     void richDocuments() {
         QTemporaryDir root;
         const auto path = root.filePath("rich.md");
@@ -1163,8 +1243,15 @@ private slots:
         QVERIFY(doc->toPlainText().contains("[说明][图]"));
         const auto code = doc->find("flowchart LR");
         QVERIFY(!code.isNull());
-        QVERIFY(code.currentFrame() != doc->rootFrame());
-        QCOMPARE(code.currentFrame(), doc->find("A --> B").currentFrame());
+        const auto blocks = backend.codeBlocks();
+        const auto box = std::find_if(blocks.cbegin(), blocks.cend(), [&](const QVariant &block) {
+            const auto range = block.toMap();
+            return range["position"].toInt() <= code.selectionStart() && code.selectionStart() <= range["endPosition"].toInt();
+        });
+        QVERIFY(box != blocks.cend());
+        QVERIFY(doc->find("A --> B").selectionEnd() <= box->toMap()["endPosition"].toInt());
+        backend.copyCode(body->property("textDocument").value<QQuickTextDocument *>(), box->toMap()["position"].toInt());
+        QCOMPARE(QGuiApplication::clipboard()->text(), "flowchart LR\n  A --> B");
         auto *table = doc->find("表格值").currentTable();
         QVERIFY(table);
         auto *page = find(window, "page");
@@ -1221,6 +1308,99 @@ private slots:
         QVERIFY(selected() > third);
         QTest::keyClick(window, Qt::Key_Space);
         QCOMPARE(selected(), 0);
+    }
+
+    void hiddenViewsFollowTheTheme() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        const auto path = s.dir.filePath("theme.md");
+        QVERIFY(write(path, "# Title\n\n```cpp\nint x = 1;\n```\n"));
+        backendOf(window)->openPath(path);
+        QTRY_COMPARE(backendOf(window)->path(), path);
+        auto *root = current(window);
+        auto *doc = find(window, "body")->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        const auto ink = [&] { return doc->find("int").charFormat().foreground().color(); };
+        const auto magenta = [&] { return s.theme.colors().value("magenta").value<QColor>(); };
+        QCOMPARE(ink(), magenta());
+        // A change while editing reaches the preview on return, even with the text unchanged.
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(root->property("editing").toBool());
+        const auto before = magenta();
+        s.theme.setMode(s.theme.light() ? "dark" : "light");
+        QTRY_VERIFY(magenta() != before);
+        QCoreApplication::processEvents();
+        QCOMPARE(ink(), before);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(!root->property("editing").toBool());
+        QCOMPARE(ink(), magenta());
+        // And a change while reading reaches the editor when it opens again.
+        auto *source = item(root, "editor")->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        const auto marker = [&] { return source->firstBlock().layout()->formats().first().format.foreground().color(); };
+        QCOMPARE(marker(), s.theme.accent());
+        s.theme.setMode(s.theme.light() ? "dark" : "light");
+        QTRY_COMPARE(ink(), magenta());
+        QVERIFY(marker() != s.theme.accent());
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(root->property("editing").toBool());
+        QCOMPARE(marker(), s.theme.accent());
+    }
+
+    void longCodeBoxStaysVisible() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        const auto path = s.dir.filePath("long.md");
+        QByteArray code;
+        for (int i = 0; i < 400; ++i)
+            code += "line " + QByteArray::number(i) + "\n";
+        const QByteArray intro = "# Top\n\n"
+                                 + QByteArray("足够长会在窗口变窄时重新折行的中文导语段落，用来验证覆盖层缓存失效。").repeated(4)
+                                 + "\n\n> 这是一段同样会在变窄或放大时重新折行的引用内容。\n\n```text\n";
+        QVERIFY(write(path, intro + code + "```\n\nEnd\n"));
+        backendOf(window)->openPath(path);
+        QTRY_COMPARE(backendOf(window)->path(), path);
+        auto *page = find(window, "page");
+        auto *body = find(window, "body");
+        auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        const auto rectOf = [body](int pos) {
+            QRectF r;
+            QMetaObject::invokeMethod(body, "positionToRectangle", Q_RETURN_ARG(QRectF, r), Q_ARG(int, pos));
+            return r;
+        };
+        const auto checkAligned = [&] {
+            auto *quote = item(body, "quoteBar");
+            auto *copy = item(body, "copyCode");
+            auto *box = find(window, "codeBox");
+            if (!quote || !copy || !box) return false;
+            const auto *header = copy->parentItem();
+            const qreal quoteY = rectOf(doc->find("引用内容").selectionStart()).top();
+            const qreal codeY = rectOf(doc->find("line 0").selectionStart()).top();
+            return qAbs(quote->y() - quoteY) < 2.0
+                   && qAbs((box->y() - body->y()) - (codeY - 12.0)) < 2.0
+                   && qAbs(header->y() - (codeY - 43.0)) < 2.0;
+        };
+        QTRY_VERIFY(checkAligned());
+        // Narrowing and zooming reflow the prose above; overlays must track the moved blocks.
+        window->resize(560, 720);
+        QTRY_VERIFY(body->width() < 560 && checkAligned());
+        QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+        QTRY_VERIFY(checkAligned());
+        // Raw mode clears overlays; returning to preview realigns them.
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_VERIFY(!item(body, "copyCode") && !find(window, "codeBox") && !item(body, "quoteBar"));
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_VERIFY(checkAligned());
+        QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
+        window->resize(940, 720);
+        QTRY_VERIFY(body->width() > 700 && checkAligned());
+        // Screens below its header, the box still covers the view while the header is gone.
+        page->setProperty("contentY", page->property("contentHeight").toReal() / 2);
+        QTRY_VERIFY(!item(body, "copyCode"));
+        auto *box = find(window, "codeBox");
+        QVERIFY(box && box->isVisible());
+        QVERIFY(box->mapToScene({0, 0}).y() < 0);
+        QVERIFY(box->mapToScene({0, box->height()}).y() > window->height());
     }
 
     void hiddenRecentActionsDontInterceptClicks() {

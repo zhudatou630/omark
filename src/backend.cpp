@@ -1,6 +1,7 @@
 #include "backend.h"
 #include "codehighlight.h"
 
+#include <QAbstractTextDocumentLayout>
 #include <QPainter>
 #include <QQuickItem>
 #include <QClipboard>
@@ -66,6 +67,25 @@ ReadResult readFile(const QString &path, const QByteArray &known) {
 }
 
 struct Run { int start, end; QTextCharFormat style; };
+
+// Fenced code is a run of blocks with the same id, boxed by margins instead of a QTextFrame:
+// inserting thousands of frames is quadratic, and the window paints the box behind the text.
+constexpr int codeBlockId = QTextFormat::UserProperty + 1;
+constexpr int codePadding = 12;
+constexpr int codeHeader = 31; // The language and copy button above the code.
+// The frame layout's spacing: a 5 px gap, the header and padding above the code, padding and 8 px below.
+constexpr int codeTop = 5 + codeHeader + codePadding;
+constexpr int codeBottom = codePadding + 8;
+
+// Qt's word-boundary wrapping can stall on huge unbroken strings.
+bool hasLongLines(const QString &text) {
+    int length = 0;
+    for (QChar c : text) {
+        if (c == '\n' || c == '\r') length = 0;
+        else if (++length > 4096) return true;
+    }
+    return false;
+}
 
 bool webUrl(const QUrl &url) {
     return url.isValid() && !url.host().isEmpty() && (url.scheme() == "https" || url.scheme() == "http");
@@ -211,6 +231,7 @@ void Backend::adopt(const QString &path, const QByteArray &bytes, const QString 
     m_large = bytes.size() > SourceFile::normalBytes;
     m_previewPath = path;
     m_source = source;
+    m_longLines = hasLongLines(source);
     m_assets = assets;
     m_editor = nullptr;
     m_composing = false;
@@ -295,16 +316,6 @@ bool Backend::largeMarkdown() const {
     return m_large && SourceFile::isMarkdown(m_file.path);
 }
 
-bool Backend::longLines() const {
-    // Qt's word-boundary wrapping can stall on huge unbroken strings.
-    int length = 0;
-    for (QChar c : m_source) {
-        if (c == '\n' || c == '\r') length = 0;
-        else if (++length > 4096) return true;
-    }
-    return false;
-}
-
 QString Backend::syntax() const {
     if (m_large) return {};
     return markdown() ? QStringLiteral("markdown") : QFileInfo(m_file.path).suffix();
@@ -322,14 +333,23 @@ QString Backend::editorText() const {
     return m_editor ? draft(m_editor->document()) : m_file.text();
 }
 
-bool Backend::attach(QQuickTextDocument *target, const QVariantMap &colors) {
+// Loads the file into a new, empty editor document.
+bool Backend::attachEditor(QQuickTextDocument *target, const QVariantMap &colors) {
+    const auto text = editorText();
+    // Setting QTextDocument directly bypasses TextEdit's automatic large-text viewport flag.
+    if (auto *item = qobject_cast<QQuickItem *>(target->parent()))
+        item->setFlag(QQuickItem::ItemObservesViewport, text.size() > 10000);
     auto *doc = target->textDocument();
-    if (draft(doc) != m_file.text()) {
+    // Highlighting as the text goes in lets Qt lay it out once, with the formats, and resize the item.
+    auto *editor = new SourceEdit(doc, colors, syntax());
+    doc->setPlainText(text);
+    if (draft(doc) != text) {
+        delete editor;
         emit failed(tr("This text cannot be edited without changing special characters"));
         return false;
     }
     doc->setModified(false);
-    m_editor = new SourceEdit(doc, colors, syntax());
+    m_editor = editor;
     connect(doc, &QTextDocument::modificationChanged, this, &Backend::modifiedChanged);
     // Undoing back to the saved text makes a pending disk change loadable again.
     connect(doc, &QTextDocument::modificationChanged, this, [this](bool changed) {
@@ -419,6 +439,7 @@ void Backend::preparePreview() {
     if (!markdown()) {
         m_assets = {};
         m_source = source;
+        m_longLines = hasLongLines(source);
         m_previewPath = m_file.path;
         emit previewChanged();
         emit previewReady(true);
@@ -432,6 +453,7 @@ void Backend::preparePreview() {
         m_assets = job->result();
         job->deleteLater();
         m_source = source;
+        m_longLines = hasLongLines(source);
         m_previewPath = m_file.path;
         m_busy = false;
         emit busyChanged();
@@ -460,15 +482,71 @@ QList<int> Backend::matches(QQuickTextDocument *target, const QString &query) co
     return positions;
 }
 
+QVariantList Backend::codeBlocks() const {
+    QVariantList list;
+    list.reserve(m_codeRanges.size());
+    for (const auto &code : m_codeRanges)
+        list.append(QVariantMap{{"position", code.start}, {"endPosition", code.end}, {"language", code.language}});
+    return list;
+}
+
 void Backend::copyCode(QQuickTextDocument *target, int position) const {
-    const auto *frame = target->textDocument()->frameAt(position);
-    if (!frame || !frame->parentFrame())
+    auto it = std::upper_bound(m_codeRanges.cbegin(), m_codeRanges.cend(), position,
+                               [](int pos, const CodeRange &range) { return pos < range.start; });
+    if (it == m_codeRanges.cbegin() || position > (--it)->end || it->end >= target->textDocument()->characterCount())
         return;
-    auto cursor = frame->firstCursorPosition();
-    cursor.setPosition(frame->lastPosition(), QTextCursor::KeepAnchor);
-    auto source = frame->frameFormat().stringProperty(QTextFormat::UserProperty);
-    if (source.isEmpty()) source = cursor.selectedText();
+    auto source = it->drawingSource;
+    if (source.isEmpty()) {
+        QTextCursor cursor(target->textDocument());
+        cursor.setPosition(it->start);
+        cursor.setPosition(it->end, QTextCursor::KeepAnchor);
+        source = cursor.selectedText();
+    }
     QGuiApplication::clipboard()->setText(source.replace(QChar::ParagraphSeparator, '\n'));
+}
+
+QVariantMap Backend::overlays(QQuickTextDocument *target, qreal top, qreal bottom) {
+    auto *doc = target->textDocument();
+    if (doc->size() != m_spanSize) {
+        // Once per layout: the y range of each quote line and code box, in document order.
+        auto *layout = doc->documentLayout();
+        // Like TextEdit.positionToRectangle(): the line at pos.
+        const auto lineAt = [&](int pos) {
+            const auto block = doc->findBlock(pos);
+            const qreal y = layout->blockBoundingRect(block).top(); // Lays the block out first.
+            const auto line = block.layout()->lineForTextPosition(pos - block.position());
+            return line.isValid() ? QRectF(0, y + line.y(), 0, line.height()) : QRectF(0, y, 0, 0);
+        };
+        m_quoteSpans.clear();
+        m_codeSpans.clear();
+        for (const auto &quote : std::as_const(m_quotes)) {
+            const qreal y = lineAt(quote.start).top();
+            m_quoteSpans.append({y, qMax(y, lineAt(quote.end).bottom())});
+        }
+        for (const auto &code : std::as_const(m_codeRanges)) {
+            // The box ends below the last line's full line height, not just its glyphs.
+            const auto end = lineAt(code.end);
+            const qreal height = doc->findBlock(code.end).blockFormat().lineHeight(end.height(), 1);
+            m_codeSpans.append({lineAt(code.start).top() - codePadding, end.top() + height + codePadding});
+        }
+        m_spanSize = doc->size();
+    }
+    // Spans don't overlap, so their bottoms are sorted too.
+    const auto first = [](const QList<Span> &spans, qreal y) {
+        return std::partition_point(spans.cbegin(), spans.cend(), [y](const Span &s) { return s.bottom <= y; });
+    };
+    QVariantList quotes, codes, headers;
+    for (auto it = first(m_quoteSpans, top); it != m_quoteSpans.cend() && it->top < bottom; ++it)
+        quotes.append(QVariantMap{{"y0", it->top}, {"y1", it->bottom}});
+    for (auto it = first(m_codeSpans, top); it != m_codeSpans.cend() && it->top - codeHeader < bottom; ++it) {
+        if (it->top < bottom)
+            codes.append(QVariantMap{{"y0", it->top}, {"y1", it->bottom}});
+        if (it->top > top) {
+            const auto &code = m_codeRanges.at(it - m_codeSpans.cbegin());
+            headers.append(QVariantMap{{"y0", it->top - codeHeader}, {"language", code.language}, {"position", code.start}});
+        }
+    }
+    return {{"quotes", quotes}, {"codes", codes}, {"headers", headers}};
 }
 
 QTextImageFormat Backend::previewFormat(QTextDocument *doc, const QImage &bitmap, QTextImageFormat image) {
@@ -485,10 +563,24 @@ QTextImageFormat Backend::previewFormat(QTextDocument *doc, const QImage &bitmap
 void Backend::indexDocument(QTextDocument *doc) {
     static const QRegularExpression punctuation(R"([^\p{L}\p{M}\p{N}\p{Pc} -])");
     QHash<QString, int> occurrences;
+    int previousFence = -1;
     for (auto block = doc->begin(); block.isValid(); block = block.next()) {
         const auto format = block.blockFormat();
+        if (format.hasProperty(codeBlockId)) {
+            const int end = block.position() + block.length() - 1;
+            const int fence = format.intProperty(codeBlockId);
+            if (fence == previousFence) {
+                m_codeRanges.last().end = end;
+            } else {
+                // A drawing keeps its source on the image.
+                const auto drawing = block.begin().fragment().charFormat().stringProperty(QTextFormat::UserProperty);
+                m_codeRanges.append({block.position(), end, format.stringProperty(QTextFormat::BlockCodeLanguage), drawing});
+            }
+            previousFence = fence;
+            continue;
+        }
         if (format.intProperty(QTextFormat::BlockQuoteLevel) > 0 && !format.hasProperty(QTextFormat::BlockCodeLanguage))
-            m_quotes.append(QVariantMap{{"start", block.position()}, {"end", block.position() + block.length() - 1}});
+            m_quotes.append({block.position(), block.position() + block.length() - 1});
         const int level = format.headingLevel();
         if (!level)
             continue;
@@ -500,12 +592,7 @@ void Backend::indexDocument(QTextDocument *doc) {
         m_anchors.insert(id, block.position());
         m_outline.append(QVariantMap{{"title", title}, {"level", level}, {"position", block.position()}});
     }
-    for (const auto *frame : doc->rootFrame()->childFrames()) {
-        if (qobject_cast<const QTextTable *>(frame))
-            continue;
-        const auto language = frame->frameFormat().stringProperty(QTextFormat::BlockCodeLanguage);
-        m_codeBlocks.append(QVariantMap{{"position", frame->firstPosition()}, {"language", language}});
-    }
+    m_spanSize = {};
     emit indexed();
 }
 
@@ -520,9 +607,15 @@ void Backend::render(QQuickTextDocument *target, bool raw, QColor surface, QColo
     m_previews.clear();
     m_outline.clear();
     m_quotes.clear();
-    m_codeBlocks.clear();
+    m_codeRanges.clear();
+    m_spanSize = {};
     // Remove overlays before replacing the document: their offsets belong to the old text.
     emit indexed();
+    // Code at either end of the document sets these again below.
+    auto page = doc->rootFrame()->frameFormat();
+    page.clearProperty(QTextFormat::FrameTopMargin);
+    page.clearProperty(QTextFormat::FrameBottomMargin);
+    doc->rootFrame()->setFrameFormat(page);
     if (raw || !markdown()) {
         doc->setPlainText(m_source);
         if (!markdown()) {
@@ -551,6 +644,11 @@ void Backend::render(QQuickTextDocument *target, bool raw, QColor surface, QColo
     QList<Fence> fences;
     int codeLine = 0;
     QHash<qint64, QImage> tinted;
+    const auto foreground = colors.value("foreground").value<QColor>();
+    auto quoteInk = foreground;
+    quoteInk.setAlphaF(0.84);
+    qreal previousBottom = 0;
+    bool afterFence = false;
     for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
         cursor.setPosition(block.position());
         auto fmt = block.blockFormat();
@@ -558,10 +656,12 @@ void Backend::render(QQuickTextDocument *target, bool raw, QColor surface, QColo
         const bool quote = fmt.intProperty(QTextFormat::BlockQuoteLevel) > 0;
         const int heading = fmt.headingLevel();
         auto *table = cursor.currentTable();
+        const auto cell = table ? table->cellAt(block.position()) : QTextTableCell();
         const bool compact = table || code || block.textList();
+        const bool fenced = code && !table && !block.textList();
         fmt.setLineHeight(heading ? 115 : 135, QTextBlockFormat::ProportionalHeight);
         fmt.setTopMargin(heading && block.position() ? 20 : 0);
-        if (code && !table && !block.textList()) {
+        if (fenced) {
             const auto language = fmt.stringProperty(QTextFormat::BlockCodeLanguage);
             if (!m_assets.starts.contains(codeLine) && !fences.isEmpty() && fences.last().end + 1 == block.position()
                 && fences.last().language == language)
@@ -573,7 +673,6 @@ void Backend::render(QQuickTextDocument *target, bool raw, QColor surface, QColo
         if (block.textList() && !block.next().textList())
             fmt.setBottomMargin(10);
         if (table && table->rows() > 1) {
-            const auto cell = table->cellAt(block.position());
             if (cell.row() == 0)
                 fmt.setAlignment(table->cellAt(1, cell.column()).firstCursorPosition().blockFormat().alignment());
         }
@@ -585,6 +684,20 @@ void Backend::render(QQuickTextDocument *target, bool raw, QColor surface, QColo
             fmt.setLeftMargin(16);
             fmt.setRightMargin(14);
         }
+        // Qt collapses adjacent margins into the larger one, so a box's margins include its neighbors'.
+        if (fenced) {
+            fmt.setLeftMargin(fmt.leftMargin() + codePadding);
+            fmt.setRightMargin(fmt.rightMargin() + codePadding);
+            fmt.setProperty(codeBlockId, int(fences.size()));
+            if (fences.last().start == block.position()) {
+                fmt.setTopMargin((afterFence ? codeBottom : previousBottom) + codeTop);
+                // The frame layout reset each box's first line to single spacing; keep the boxes' height.
+                fmt.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+            }
+        } else if (afterFence && !table) {
+            fmt.setTopMargin(fmt.topMargin() + codeBottom);
+        }
+        previousBottom = fmt.bottomMargin();
         cursor.setBlockFormat(fmt);
         if (table && table->firstPosition() == block.position()) {
             auto tf = table->format();
@@ -594,19 +707,19 @@ void Backend::render(QQuickTextDocument *target, bool raw, QColor surface, QColo
             tf.setCellPadding(7);
             tf.setCellSpacing(0);
             tf.setWidth(QTextLength(QTextLength::PercentageLength, 100));
+            // Measured against the frame layout: before a table, Qt applies only part of the code's bottom margin.
+            if (afterFence) tf.setTopMargin(codePadding);
             table->setFormat(tf);
         }
+        afterFence = fenced;
         // Editing can merge adjacent fragments and invalidate the iterator.
         QList<Run> runs;
         for (auto it = block.begin(); !it.atEnd(); ++it) {
             const auto part = it.fragment();
             auto style = part.charFormat();
-            if (quote && !code) {
-                auto ink = colors.value("foreground").value<QColor>();
-                ink.setAlphaF(0.84);
-                style.setForeground(ink);
-            }
-            if (table && table->cellAt(block.position()).row() == 0)
+            if (quote && !code)
+                style.setForeground(quoteInk);
+            if (table && cell.row() == 0)
                 style.setFontWeight(QFont::Bold);
             if (style.isAnchor()) {
                 const auto href = style.anchorHref();
@@ -651,7 +764,7 @@ void Backend::render(QQuickTextDocument *target, bool raw, QColor surface, QColo
                 if (!tinted.contains(key)) {
                     QPainter tint(&bitmap);
                     tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
-                    tint.fillRect(bitmap.rect(), colors.value("foreground").value<QColor>());
+                    tint.fillRect(bitmap.rect(), foreground);
                     tint.end();
                     tinted.insert(key, bitmap);
                 } else {
@@ -674,18 +787,13 @@ void Backend::render(QQuickTextDocument *target, bool raw, QColor surface, QColo
             cursor.setCharFormat(previewFormat(doc, bitmap, image));
         }
     }
-    QTextFrameFormat frame;
-    frame.setBackground(surface);
-    frame.setPadding(12);
-    frame.setWidth(QTextLength(QTextLength::PercentageLength, 100));
+    // Backwards, so replacing a drawing's text keeps the earlier offsets.
     for (auto it = fences.crbegin(); it != fences.crend(); ++it) {
         cursor.setPosition(it->start);
         cursor.setPosition(it->end, QTextCursor::KeepAnchor);
-        frame.setProperty(QTextFormat::BlockCodeLanguage, it->language);
-        frame.clearProperty(QTextFormat::UserProperty);
+        auto box = doc->findBlock(it->start).blockFormat();
         auto bitmap = m_assets.drawings.value(it->line);
         if (!bitmap.isNull() && (it->language == "mermaid" || it->language == "svg")) {
-            frame.setProperty(QTextFormat::UserProperty, cursor.selectedText());
             if (it->language == "mermaid") {
                 const bool dark = surface.lightness() < 128;
                 if (dark) bitmap.invertPixels();
@@ -696,26 +804,24 @@ void Backend::render(QQuickTextDocument *target, bool raw, QColor surface, QColo
             auto image = previewFormat(doc, bitmap);
             image.setWidth(bitmap.width() / 2.0);
             image.setMaximumWidth(QTextLength(QTextLength::PercentageLength, 91));
+            // Copy and the source map read the drawing's text here.
+            image.setProperty(QTextFormat::UserProperty, cursor.selectedText());
             cursor.insertImage(image);
-            cursor.setPosition(it->start);
-            cursor.setPosition(it->start + 1, QTextCursor::KeepAnchor);
+            box.setAlignment(Qt::AlignHCenter | Qt::AlignAbsolute);
+            box.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
         } else {
             highlightCode(doc, it->start, it->end, it->language, colors);
+            cursor.setPosition(it->end);
+            box = cursor.blockFormat();
         }
-        auto *box = cursor.insertFrame(frame);
-        if (frame.hasProperty(QTextFormat::UserProperty)) {
-            QTextBlockFormat center;
-            center.setAlignment(Qt::AlignHCenter | Qt::AlignAbsolute);
-            box->firstCursorPosition().setBlockFormat(center);
-        }
-        QTextBlockFormat edge;
-        edge.setLineHeight(36, QTextBlockFormat::FixedHeight);
-        cursor.setPosition(box->firstPosition() - 1);
-        cursor.setBlockFormat(edge);
-        edge.setLineHeight(8, QTextBlockFormat::FixedHeight);
-        cursor.setPosition(box->lastPosition() + 1);
-        cursor.setBlockFormat(edge);
+        box.setBottomMargin(codeBottom);
+        cursor.setBlockFormat(box);
     }
+    // Qt ignores the margins at the start and end of the document.
+    page = doc->rootFrame()->frameFormat();
+    if (doc->firstBlock().blockFormat().hasProperty(codeBlockId)) page.setTopMargin(codeTop);
+    if (doc->lastBlock().blockFormat().hasProperty(codeBlockId)) page.setBottomMargin(codeBottom);
+    doc->rootFrame()->setFrameFormat(page);
     doc->setLayoutEnabled(true);
     cursor.endEditBlock();
     indexDocument(doc);

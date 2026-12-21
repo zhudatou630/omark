@@ -6,6 +6,7 @@
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <algorithm>
 
 namespace {
 
@@ -15,6 +16,8 @@ const QRegularExpression fence(R"(^ {0,3}(`{3,}|~{3,}))");
 const QRegularExpression prefix(
     R"(^([ \t]*(?:>[ \t]?)*)[ \t]*(?:([-*+]|(\d{1,9})([.)]))([ \t]+|$)(?:(\[[ xX]\])(?:[ \t]+|$))?)?)");
 const QString unit = QStringLiteral("    ");
+// Indexes into SourceEdit::m_styles: a color times 4, plus Bold and Italic.
+enum Style : quint8 { Plain = 0, Marker = 4, Muted = 8, Link = 12, Code = 16, Bold = 1, Italic = 2 };
 
 QString trimEnd(QString s) {
     while (!s.isEmpty() && s.back().isSpace())
@@ -162,7 +165,7 @@ bool link(QTextCursor &c) {
 } // namespace
 
 SourceEdit::SourceEdit(QTextDocument *doc, const QVariantMap &colors, const QString &language)
-    : QSyntaxHighlighter(doc), m_language(language) {
+    : QSyntaxHighlighter(doc), m_language(language), m_code(codeLanguage(language)) {
     setColors(colors);
 }
 
@@ -170,34 +173,38 @@ void SourceEdit::setLanguage(const QString &language) {
     if (language == m_language)
         return;
     m_language = language;
+    m_code = codeLanguage(language);
     refresh();
 }
 
 void SourceEdit::setColors(const QVariantMap &colors) {
-    m_colors = colors;
+    m_palette = CodePalette(colors);
     const auto color = [&](const char *key) { return colors.value(key).value<QColor>(); };
-    // Like codehighlight.cpp: theme muted is often too dark to read.
-    QColor muted = color("foreground");
-    muted.setAlphaF(0.7);
-    m_marker = {};
-    m_marker.setForeground(color("accent"));
-    m_muted = {};
-    m_muted.setForeground(muted);
-    m_code = {};
+    QTextCharFormat bases[5];
+    bases[Marker / 4].setForeground(color("accent"));
+    // The code palette's muted: the theme's is often too dark to read.
+    bases[Muted / 4] = m_palette.muted;
     // Large fenced blocks should not compete with headings and links.
     const auto green = color("green"), ink = color("foreground");
-    m_code.setForeground(QColor::fromRgbF((green.redF() + ink.redF()) / 2,
-                                         (green.greenF() + ink.greenF()) / 2,
-                                         (green.blueF() + ink.blueF()) / 2));
-    m_link = {};
-    m_link.setForeground(color("blue"));
+    bases[Code / 4].setForeground(QColor::fromRgbF((green.redF() + ink.redF()) / 2,
+                                                   (green.greenF() + ink.greenF()) / 2,
+                                                   (green.blueF() + ink.blueF()) / 2));
+    bases[Link / 4].setForeground(color("blue"));
+    for (int i = 0; i < int(m_styles.size()); ++i) {
+        m_styles[i] = bases[i / 4];
+        if (i & Bold) m_styles[i].setFontWeight(QFont::Bold);
+        if (i & Italic) m_styles[i].setFontItalic(true);
+    }
     refresh();
 }
 
 void SourceEdit::refresh() {
     // Batch format changes, then finish layout on the GUI thread before Qt Quick paints.
-    document()->setLayoutEnabled(false);
+    // A caller that already paused layout lays out once itself.
+    const bool wasEnabled = document()->isLayoutEnabled();
+    if (wasEnabled) document()->setLayoutEnabled(false);
     rehighlight();
+    if (!wasEnabled) return;
     document()->setLayoutEnabled(true);
     document()->size();
 }
@@ -207,9 +214,7 @@ void SourceEdit::highlightBlock(const QString &text) {
         setCurrentBlockState(0);
         // Same limit as highlightCode(): large documents stay plain.
         if (document()->characterCount() <= 100000)
-            codeTokens(text, m_language, m_colors, [this](int start, int length, const QColor &ink) {
-                QTextCharFormat format;
-                format.setForeground(ink);
+            codeTokens(text, m_code, m_palette, [this](int start, int length, const QTextCharFormat &format) {
                 setFormat(start, length, format);
             });
         return;
@@ -219,65 +224,82 @@ void SourceEdit::highlightBlock(const QString &text) {
     if (state > 0) {
         const bool closes = f.hasMatch() && f.captured(1)[0] == (state & 1 ? '~' : '`')
                          && f.capturedLength(1) >= state / 2 && QStringView(text).mid(f.capturedEnd()).trimmed().isEmpty();
-        setFormat(0, text.size(), closes ? m_muted : m_code);
+        setFormat(0, text.size(), m_styles[closes ? Muted : Code]);
         setCurrentBlockState(closes ? 0 : state);
         return;
     }
     // A backtick fence's info string can't hold a backtick.
     if (f.hasMatch() && !(f.captured(1)[0] == '`' && text.indexOf('`', f.capturedEnd()) >= 0)) {
-        setFormat(0, text.size(), m_muted);
+        setFormat(0, text.size(), m_styles[Muted]);
         setCurrentBlockState(f.capturedLength(1) * 2 + (f.captured(1)[0] == '~'));
         return;
     }
     setCurrentBlockState(0);
     // Qt's text layout can be quadratic in the number of formats on one line.
-    if (text.size() > 4096)
+    const int n = int(text.size());
+    if (n > 4096)
         return;
 
     static const QRegularExpression rule(R"(^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$)");
     if (rule.match(text).hasMatch()) {
-        setFormat(0, text.size(), m_muted);
+        setFormat(0, n, m_styles[Muted]);
         return;
     }
-    const auto merge = [this](int start, int length, auto change) {
-        for (int i = start; i < start + length; ++i) {
-            QTextCharFormat format = this->format(i);
-            change(format);
-            setFormat(i, 1, format);
-        }
+    // Combine the rules per character, then hand Qt one format per run.
+    quint8 styles[4096];
+    std::fill_n(styles, n, quint8(Plain));
+    const auto mark = [&](qsizetype start, qsizetype length, auto change) {
+        for (qsizetype i = start; i < start + length; ++i)
+            styles[i] = change(styles[i]);
     };
-    const auto bold = [](QTextCharFormat &format) { format.setFontWeight(QFont::Bold); };
+    const auto bold = [](quint8 s) { return quint8(s | Bold); };
+    const auto set = [](quint8 style) { return [style](quint8) { return style; }; };
     static const QRegularExpression heading(R"(^ {0,3}(#{1,6})(?:[ \t]|$))");
     if (const auto m = heading.match(text); m.hasMatch()) {
-        merge(0, text.size(), bold);
-        merge(m.capturedStart(1), m.capturedLength(1), [this](QTextCharFormat &format) { format.merge(m_marker); });
+        mark(0, n, bold);
+        mark(m.capturedStart(1), m.capturedLength(1), [](quint8 s) { return quint8((s & (Bold | Italic)) | Marker); });
     } else if (const auto m = prefix.match(text); m.capturedLength(0)) {
         for (int i = 0; i < m.capturedLength(1); ++i)
             if (text[i] == '>')
-                setFormat(i, 1, m_marker);
+                styles[i] = Marker;
         for (int group : {2, 6})
             if (m.hasCaptured(group))
-                setFormat(m.capturedStart(group), m.capturedLength(group), m_marker);
+                mark(m.capturedStart(group), m.capturedLength(group), set(Marker));
     }
 
-    static const QRegularExpression strong(R"((\*\*|__)(?=\S)(.+?)(?<=\S)\1)");
-    for (const auto &m : strong.globalMatch(text))
-        merge(m.capturedStart(), m.capturedLength(), bold);
-    static const QRegularExpression emphasis(
-        R"((?<![*\w])\*(?=[^\s*]).*?(?<=[^\s*])\*(?![*\w])|(?<![_\w])_(?=[^\s_]).*?(?<=[^\s_])_(?![_\w]))");
-    for (const auto &m : emphasis.globalMatch(text))
-        merge(m.capturedStart(), m.capturedLength(), [](QTextCharFormat &format) { format.setFontItalic(true); });
-    static const QRegularExpression links(R"(!?\[([^\]]*)\]\([^)]*\)|<[a-z][a-z0-9+.-]*:[^>\s]+>)",
-                                          QRegularExpression::CaseInsensitiveOption);
-    for (const auto &m : links.globalMatch(text)) {
-        setFormat(m.capturedStart(), m.capturedLength(), m.hasCaptured(1) ? m_muted : m_link);
-        if (m.hasCaptured(1))
-            setFormat(m.capturedStart(1), m.capturedLength(1), m_link);
+    // Skip the inline rules a line cannot match.
+    if (text.contains('*') || text.contains('_')) {
+        static const QRegularExpression strong(R"((\*\*|__)(?=\S)(.+?)(?<=\S)\1)");
+        for (const auto &m : strong.globalMatch(text))
+            mark(m.capturedStart(), m.capturedLength(), bold);
+        static const QRegularExpression emphasis(
+            R"((?<![*\w])\*(?=[^\s*]).*?(?<=[^\s*])\*(?![*\w])|(?<![_\w])_(?=[^\s_]).*?(?<=[^\s_])_(?![_\w]))");
+        for (const auto &m : emphasis.globalMatch(text))
+            mark(m.capturedStart(), m.capturedLength(), [](quint8 s) { return quint8(s | Italic); });
+    }
+    if (text.contains('[') || text.contains('<')) {
+        static const QRegularExpression links(R"(!?\[([^\]]*)\]\([^)]*\)|<[a-z][a-z0-9+.-]*:[^>\s]+>)",
+                                              QRegularExpression::CaseInsensitiveOption);
+        for (const auto &m : links.globalMatch(text)) {
+            mark(m.capturedStart(), m.capturedLength(), set(m.hasCaptured(1) ? Muted : Link));
+            if (m.hasCaptured(1))
+                mark(m.capturedStart(1), m.capturedLength(1), set(Link));
+        }
     }
     // Last, so nothing inside a code span keeps another format.
-    static const QRegularExpression code(R"((?<!`)(`+)(?!`).+?(?<!`)\1(?!`))");
-    for (const auto &m : code.globalMatch(text))
-        setFormat(m.capturedStart(), m.capturedLength(), m_code);
+    if (text.contains('`')) {
+        static const QRegularExpression code(R"((?<!`)(`+)(?!`).+?(?<!`)\1(?!`))");
+        for (const auto &m : code.globalMatch(text))
+            mark(m.capturedStart(), m.capturedLength(), set(Code));
+    }
+    for (int i = 0; i < n;) {
+        int j = i + 1;
+        while (j < n && styles[j] == styles[i])
+            ++j;
+        if (styles[i] != Plain)
+            setFormat(i, j - i, m_styles[styles[i]]);
+        i = j;
+    }
 }
 
 bool SourceEdit::key(QTextCursor &cursor, int key, int modifiers, bool markdown) {

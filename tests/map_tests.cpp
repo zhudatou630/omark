@@ -1,5 +1,7 @@
+#include <QClipboard>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QGuiApplication>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QTemporaryDir>
@@ -171,7 +173,7 @@ private slots:
     }
 
     void objects() {
-        // Mimic Backend's formula image and drawing frame, which need the offline renderers.
+        // Mimic Backend's formula and drawing images, which need the offline renderers.
         const QString source = "a $x^2$ b\n\n~~~mermaid\ngraph\n~~~\n\nend\n";
         QTextDocument doc;
         QTextCursor cursor(&doc);
@@ -182,13 +184,11 @@ private slots:
         cursor.insertImage(formula);
         cursor.insertText(" b");
         cursor.insertBlock();
-        QTextFrameFormat frame;
-        frame.setProperty(QTextFormat::UserProperty, "graph");
-        cursor.insertFrame(frame);
         QTextImageFormat drawing;
         drawing.setName("d");
+        drawing.setProperty(QTextFormat::UserProperty, "graph");
         cursor.insertImage(drawing);
-        cursor = doc.rootFrame()->lastCursorPosition();
+        cursor.insertBlock();
         cursor.insertText("end");
         SourceMap map;
         map.build(source, &doc);
@@ -203,6 +203,68 @@ private slots:
         QCOMPARE(map.toSource(d), int(source.indexOf("graph")));
         QCOMPARE(map.toSource(int(raw.indexOf("end"))), int(source.indexOf("end")));
         QCOMPARE(map.toRendered(int(source.indexOf("end"))), int(raw.indexOf("end")));
+    }
+
+    void quotedFenceAndReferenceImages() {
+        // Quoted fence language names must not capture matching code on the next line.
+        const QByteArray quoted = "> ~~~cpp\n> cpp();\n> ~~~\n>\n> ~~~cpp\n> cpp();\n> ~~~\n";
+        Rendered q;
+        QVERIFY(q.render(quoted));
+        QCOMPARE(q.mismatches(), 0);
+        QCOMPARE(q.map.toSource(nth(q.raw, "cpp()", 0)), nth(q.source, "cpp()", 0));
+        QCOMPARE(q.map.toSource(nth(q.raw, "cpp()", 1)), nth(q.source, "cpp()", 1));
+
+        // A literal quoted fence inside a Markdown example is code, not a fence to skip.
+        const QByteArray tutorial = "```markdown\n> ~~~cpp\n> cpp();\n> ~~~\n```\n";
+        Rendered tut;
+        QVERIFY(tut.render(tutorial));
+        QCOMPARE(tut.mismatches(), 0);
+        QVERIFY(tut.same("> ~~~cpp", 0, 0));
+        QVERIFY(tut.same("> cpp();", 0, 0));
+        QVERIFY(tut.same("> ~~~", 1, 1));
+
+        // Repeated reference-style images have no "](" in the source and must stay linear.
+        QByteArray refs = QByteArray("![a][img]\n\n").repeated(120) + "tail\n\n[img]: share/ridge.png\n";
+        Rendered ref;
+        QVERIFY(ref.render(refs, QFINDTESTDATA("../share/ridge.png")));
+        QElapsedTimer timer;
+        timer.start();
+        ref.map.build(ref.source, ref.doc);
+        QVERIFY(timer.elapsed() < 200);
+        QVERIFY(ref.same("tail", 0, 0));
+    }
+
+    void manyCodeBlocks() {
+        // More fences than frames handled well, with drawings between them and fences of one language touching.
+        const QByteArray svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>"
+                               "<rect width='40' height='20' fill='red'/></svg>";
+        QByteArray text;
+        QStringList expected;
+        for (int i = 0; i < 70; ++i) {
+            if (i % 10 == 5) {
+                text += "~~~svg\n" + svg + "\n~~~\n\n";
+                expected << svg;
+            }
+            const auto code = "int v" + QByteArray::number(i) + " = 1;\n\nnext(" + QByteArray::number(i) + ");";
+            text += "```cpp\n" + code + "\n```\n" + (i % 2 ? "\n" : "");
+            expected << code;
+        }
+        Rendered r;
+        QVERIFY(r.render(text));
+        QCOMPARE(r.mismatches(), 0);
+        const auto blocks = r.backend.codeBlocks();
+        QCOMPARE(blocks.size(), expected.size());
+        auto *target = r.view->property("textDocument").value<QQuickTextDocument *>();
+        for (int i = 0; i < blocks.size(); ++i) {
+            r.backend.copyCode(target, blocks[i].toMap()["position"].toInt());
+            QCOMPARE(QGuiApplication::clipboard()->text(), expected[i]);
+        }
+        for (int i = 0; i < 70; ++i) {
+            QVERIFY(r.same("int v" + QString::number(i) + " =", 0, 0));
+            QVERIFY(r.same("next(" + QString::number(i) + ")", 0, 0));
+        }
+        if (const int drawing = int(r.raw.indexOf(QChar::ObjectReplacementCharacter)); drawing >= 0)
+            QCOMPARE(r.map.toSource(drawing), int(r.source.indexOf(svg)));
     }
 
     void largeDocument() {

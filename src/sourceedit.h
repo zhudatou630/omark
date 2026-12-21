@@ -3,6 +3,9 @@
 #include <QSyntaxHighlighter>
 #include <QTextCharFormat>
 #include <QVariantMap>
+#include <array>
+
+#include "codehighlight.h"
 
 class QTextCursor;
 
@@ -22,7 +25,9 @@ protected:
 
 private:
     void refresh();
-    QVariantMap m_colors;
     QString m_language;
-    QTextCharFormat m_marker, m_muted, m_code, m_link;
+    CodeLanguage m_code = CodeLanguage::None;
+    CodePalette m_palette{QVariantMap()};
+    // Markdown styles: plain, marker, muted, link and code, each also bold, italic and both.
+    std::array<QTextCharFormat, 20> m_styles;
 };

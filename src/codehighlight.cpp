@@ -5,37 +5,50 @@
 #include <QTextCursor>
 #include <QTextDocument>
 
-void codeTokens(const QString &text, const QString &language, const QVariantMap &colors,
-                const std::function<void(int, int, const QColor &)> &paint) {
-    // Qt's text layout can be quadratic in the number of formats on one line.
-    if (text.size() > 4096)
-        return;
-    const auto ink = [&](const char *role) {
-        if (role != QLatin1StringView("muted"))
-            return colors.value(role).value<QColor>();
-        auto muted = colors.value("foreground").value<QColor>();
-        muted.setAlphaF(0.7);
-        return muted;
-    };
-    const auto lang = language.toLower();
-    if (lang == u"ini" || lang == u"conf" || lang == u"cfg") {
-        // One line is a comment, a [section] or key = value; inline comments stay in the value.
-        static const QRegularExpression ini(R"(^\s*(?:([#;].*)|(\[[^\]]*\])|([^=:\s][^=:]*?)\s*[=:]\s*(.*)))");
-        const auto m = ini.match(text);
-        static const char *roles[]{nullptr, "muted", "magenta", "cyan", "green"};
-        for (int group = 1; group <= 4; ++group)
-            if (m.capturedLength(group) > 0)
-                paint(m.capturedStart(group), m.capturedLength(group), ink(roles[group]));
-        return;
-    }
+CodeLanguage codeLanguage(const QString &name) {
+    const auto lang = name.toLower();
+    if (lang == u"ini" || lang == u"conf" || lang == u"cfg")
+        return CodeLanguage::Ini;
     static const QStringList slashLanguages{"c", "h", "cpp", "c++", "cc", "cxx", "hpp", "cs", "csharp", "java", "go",
                                      "rust", "rs", "js", "javascript", "jsx", "mjs", "cjs", "ts", "typescript", "tsx",
                                      "json", "jsonc"};
     static const QStringList hashLanguages{"py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml",
                                     "ruby", "rb"};
-    const bool hash = hashLanguages.contains(lang);
-    if (!hash && !slashLanguages.contains(lang))
+    if (hashLanguages.contains(lang))
+        return CodeLanguage::Hash;
+    return slashLanguages.contains(lang) ? CodeLanguage::Slash : CodeLanguage::None;
+}
+
+CodePalette::CodePalette(const QVariantMap &colors) {
+    const auto ink = [&](const char *role) {
+        QTextCharFormat format;
+        format.setForeground(colors.value(role).value<QColor>());
+        return format;
+    };
+    magenta = ink("magenta");
+    cyan = ink("cyan");
+    green = ink("green");
+    orange = ink("orange");
+    auto faded = colors.value("foreground").value<QColor>();
+    faded.setAlphaF(0.7);
+    muted.setForeground(faded);
+}
+
+void codeTokens(const QString &text, CodeLanguage language, const CodePalette &palette,
+                const std::function<void(int, int, const QTextCharFormat &)> &paint) {
+    // Qt's text layout can be quadratic in the number of formats on one line.
+    if (text.size() > 4096 || language == CodeLanguage::None)
         return;
+    if (language == CodeLanguage::Ini) {
+        // One line is a comment, a [section] or key = value; inline comments stay in the value.
+        static const QRegularExpression ini(R"(^\s*(?:([#;].*)|(\[[^\]]*\])|([^=:\s][^=:]*?)\s*[=:]\s*(.*)))");
+        const auto m = ini.match(text);
+        const QTextCharFormat *roles[]{nullptr, &palette.muted, &palette.magenta, &palette.cyan, &palette.green};
+        for (int group = 1; group <= 4; ++group)
+            if (m.capturedLength(group) > 0)
+                paint(m.capturedStart(group), m.capturedLength(group), *roles[group]);
+        return;
+    }
     static const QString tokens = QStringLiteral(
         "|(?:\"(?:\\\\.|[^\"\\\\])*+\"|'(?:\\\\.|[^'\\\\])*+'|\x60[^\x60]*\x60)"
         "|\\b(?:0x[0-9a-fA-F]+|[0-9]+(?:\\.[0-9]+)?|true|false|null|True|False|None|nil|undefined)\\b"
@@ -46,21 +59,22 @@ void codeTokens(const QString &text, const QString &language, const QVariantMap 
         "|\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()");
     static const QRegularExpression cStyle("//.*|/\\*.*?\\*/" + tokens);
     static const QRegularExpression hashStyle("#.*" + tokens);
-    const auto &pattern = hash ? hashStyle : cStyle;
+    const auto &pattern = language == CodeLanguage::Hash ? hashStyle : cStyle;
     for (const auto &match : pattern.globalMatch(text)) {
         const auto token = match.capturedView();
         const auto first = token.front();
-        const char *role = "magenta";
+        const int end = int(match.capturedEnd());
+        const QTextCharFormat *role = &palette.magenta;
         if (first == '/' || first == '#')
-            role = "muted";
+            role = &palette.muted;
         else if (first == '"' || first == '\'' || first == '\x60')
-            role = "green";
+            role = &palette.green;
         else if (first.isDigit() || token == u"true" || token == u"false" || token == u"null"
                  || token == u"True" || token == u"False" || token == u"None")
-            role = "orange";
-        else if (text.mid(match.capturedEnd(), 1) == "(")
-            role = "cyan";
-        paint(match.capturedStart(), match.capturedLength(), ink(role));
+            role = &palette.orange;
+        else if (end < text.size() && text[end] == '(')
+            role = &palette.cyan;
+        paint(match.capturedStart(), match.capturedLength(), *role);
     }
 }
 
@@ -68,11 +82,13 @@ void highlightCode(QTextDocument *doc, int start, int end, const QString &langua
     // Qt's text layout can be quadratic in the number of formats on one line.
     if (end <= start || end - start > 100000)
         return;
+    const auto lang = codeLanguage(language);
+    if (lang == CodeLanguage::None)
+        return;
+    const CodePalette palette(colors);
     QTextCursor cursor(doc);
     for (auto block = doc->findBlock(start); block.isValid() && block.position() < end; block = block.next()) {
-        codeTokens(block.text(), language, colors, [&](int from, int length, const QColor &ink) {
-            QTextCharFormat style;
-            style.setForeground(ink);
+        codeTokens(block.text(), lang, palette, [&](int from, int length, const QTextCharFormat &style) {
             cursor.setPosition(block.position() + from);
             cursor.setPosition(block.position() + from + length, QTextCursor::KeepAnchor);
             cursor.mergeCharFormat(style);

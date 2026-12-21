@@ -12,6 +12,9 @@ FocusScope {
     property string target: ""
     property string pendingError: ""
     property bool staleTheme: false
+    // The hidden view of the active tab follows a theme change when it is shown again.
+    property bool staleEditorTheme: false
+    property bool stalePreviewTheme: false
     visible: active
     width: tabs.width
     height: tabs.height
@@ -49,6 +52,7 @@ FocusScope {
         lightbox.close()
         if (reset) page.contentX = 0
         if (sourceView && reset) body.reflow()
+        stalePreviewTheme = false
         backend.render(body.textDocument, raw, surface, (!theme.light && theme.colors.bright_blue) || theme.colors.blue, theme.colors)
         if (search.visible && !editing) search.refresh(search.current)
         page.scrollTo(fraction * (page.contentHeight - page.height))
@@ -101,12 +105,14 @@ FocusScope {
         page.scrollTo(page.contentY)
         if (!editor.active) {
             editor.active = true
-            const input = editor.item.field
-            input.text = backend.editorText()
-            if (!backend.attach(input.textDocument, theme.colors)) {
+            staleEditorTheme = false
+            if (!backend.attachEditor(editor.item.field.textDocument, theme.colors)) {
                 editor.active = false
                 return
             }
+        } else if (staleEditorTheme) {
+            staleEditorTheme = false
+            backend.recolor(theme.colors)
         }
         let sourcePos = 0
         let offset = 24
@@ -154,11 +160,19 @@ FocusScope {
         page.stopGlide()
         if (editor.active) editor.item.stopGlide()
     }
+    function applyTheme(later: bool) {
+        if (editing) {
+            backend.recolor(theme.colors)
+            stalePreviewTheme = loaded && !raw
+        } else {
+            staleEditorTheme = editor.active
+            if (loaded && !raw) later ? Qt.callLater(display, false) : display(false)
+        }
+    }
     function resume() {
         if (staleTheme) {
             staleTheme = false
-            backend.recolor(theme.colors)
-            if (loaded && !raw) display(false)
+            applyTheme(false)
         }
         if (pendingError) {
             message.text = pendingError
@@ -239,6 +253,7 @@ FocusScope {
             const wasEditing = win.editing
             win.editing = false
             if (wasEditing && win.raw) { win.raw = false; changed = true }
+            if (win.stalePreviewTheme) changed = true
             if (changed) win.display(false)
             if (!wasEditing) return
             const pos = win.sourceView || win.anchorPosition === 0 ? win.anchorPosition : backend.mapPosition(body.textDocument, win.anchorPosition, false)
@@ -286,9 +301,8 @@ FocusScope {
             if (win.active) { message.text = reason; error.open() }
         }
         function onChanged() {
-            if (!win.active) { win.staleTheme = true; return }
-            backend.recolor(theme.colors)
-            if (win.loaded && !win.raw) Qt.callLater(win.display, false)
+            if (!win.active) win.staleTheme = true
+            else win.applyTheme(true)
         }
     }
 
@@ -780,6 +794,21 @@ FocusScope {
                     width: band.width
                     height: page.contentHeight
                     y: -band.y
+                    // Code boxes go under the text and its selection.
+                    Repeater {
+                        model: ListModel { id: codeBoxes }
+                        delegate: Rectangle {
+                            required property real y0
+                            required property real y1
+                            objectName: "codeBox"
+                            z: -1
+                            x: body.x
+                            y: body.y + y0
+                            width: body.width
+                            height: y1 - y0
+                            color: win.surface
+                        }
+                    }
                 }
             }
             TextEdit {
@@ -813,52 +842,77 @@ FocusScope {
                 color: theme.foreground
                 selectionColor: theme.colors.selection
                 selectedTextColor: theme.foreground
-                function rectAt(pos: int): rect {
-                    return pos <= length && contentHeight > 0 && width > 0 ? positionToRectangle(pos) : Qt.rect(0, 0, 0, 0)
+                // Only what lies in the band; it moves a screen at a time, not on every scroll step.
+                function placeOverlays() {
+                    const found = contentHeight > 0 && width > 0 ? backend.overlays(textDocument, band.y - y, band.y + band.height - y) : {}
+                    // Update rows in place, so the delegates move with the band instead of being made again.
+                    for (const [rows, items] of [[quoteBars, found.quotes], [codeBoxes, found.codes], [codeHeaders, found.headers]]) {
+                        const list = items || []
+                        while (rows.count > list.length) rows.remove(rows.count - 1)
+                        list.forEach((item, i) => i < rows.count ? rows.set(i, item) : rows.append(item))
+                    }
+                }
+                onContentHeightChanged: placeOverlays()
+                onWidthChanged: placeOverlays()
+                onYChanged: placeOverlays()
+                Connections {
+                    target: band
+                    function onYChanged() { body.placeOverlays() }
+                    function onHeightChanged() { body.placeOverlays() }
+                }
+                property int copiedPosition: -1
+                Timer { id: copiedTimer; interval: 1200; onTriggered: body.copiedPosition = -1 }
+                Connections {
+                    target: backend
+                    function onIndexed() {
+                        body.copiedPosition = -1
+                        copiedTimer.stop()
+                        body.placeOverlays()
+                    }
                 }
                 Repeater {
-                    model: backend.quotes
+                    model: ListModel { id: quoteBars }
                     delegate: Rectangle {
-                        required property var modelData
+                        required property real y0
+                        required property real y1
+                        objectName: "quoteBar"
                         width: 3
-                        y: body.rectAt(modelData.start).y
-                        height: Math.max(0, body.rectAt(modelData.end).bottom - y)
+                        y: y0
+                        height: y1 - y0
                         color: Qt.alpha(theme.accent, 0.6)
                     }
                 }
                 Repeater {
-                    model: backend.codeBlocks
-                    delegate: Loader {
+                    model: ListModel { id: codeHeaders }
+                    delegate: Rectangle {
                         id: header
-                        required property var modelData
-                        x: 0
+                        required property real y0
+                        required property string language
+                        required property int position
                         width: body.width
                         height: 31
-                        y: body.rectAt(modelData.position).y - height - 12
-                        active: y + height > page.contentY - body.y - 100 && y < page.contentY + page.height + 100
-                        sourceComponent: Rectangle {
-                            color: win.surface
-                            Label {
-                                anchors { left: parent.left; leftMargin: 12; verticalCenter: parent.verticalCenter }
-                                width: parent.width - 64
-                                textFormat: Text.PlainText
-                                text: header.modelData.language || qsTr("Code")
-                                elide: Text.ElideRight
-                                color: theme.accent
-                                font.pixelSize: theme.textSize
-                                font.family: "monospace"
-                            }
-                            IconButton {
-                                objectName: "copyCode"
-                                anchors.right: parent.right
-                                height: parent.height
-                                glyph: copied.running ? "\uf00c" : "\uf0c5"
-                                text: qsTr("Copy code")
-                                onClicked: {
-                                    backend.copyCode(body.textDocument, header.modelData.position)
-                                    copied.restart()
-                                }
-                                Timer { id: copied; interval: 1200 }
+                        y: y0
+                        color: win.surface
+                        Label {
+                            anchors { left: parent.left; leftMargin: 12; verticalCenter: parent.verticalCenter }
+                            width: parent.width - 64
+                            textFormat: Text.PlainText
+                            text: header.language || qsTr("Code")
+                            elide: Text.ElideRight
+                            color: theme.accent
+                            font.pixelSize: theme.textSize
+                            font.family: "monospace"
+                        }
+                        IconButton {
+                            objectName: "copyCode"
+                            anchors.right: parent.right
+                            height: parent.height
+                            glyph: body.copiedPosition === header.position ? "\uf00c" : "\uf0c5"
+                            text: qsTr("Copy code")
+                            onClicked: {
+                                backend.copyCode(body.textDocument, header.position)
+                                body.copiedPosition = header.position
+                                copiedTimer.restart()
                             }
                         }
                     }

@@ -14,8 +14,9 @@ bool spacing(QChar c) {
 } // namespace
 
 void SourceMap::build(const QString &source, const QTextDocument *rendered) {
-    // Both may start after a table row's closing pipe; line markers only count at a line start.
-    static const QRegularExpression fence(R"([ \t|]*\n*([ \t]*(?:`{3,}|~{3,})[^\n]*)\n)");
+    // Both may start after a table row's closing pipe or inside a blockquote; line markers only count at a line start.
+    // Group 1 keeps any leading '>' so a literal "> ~~~" inside a fence matches block.text(); group 2 strips it.
+    static const QRegularExpression fence(R"((?:[ \t|>]*\n)*((?:[ \t]*>[ \t]?)*([ \t]*(?:`{3,}|~{3,})[^\n]*))\n)");
     static const QRegularExpression prefix(
         R"([ \t|]*(?:\n*(?<![^\n])[ \t]*(?:>[ \t]?)*[ \t]*(?:[-+*][ \t]+(?:\[[ xX]\][ \t]+)?|\d{1,9}[.)][ \t]+|#{1,6}[ \t]+)?)?)");
     // QString is valid UTF-16, so skip the whole-subject check on every per-block match.
@@ -77,8 +78,8 @@ void SourceMap::build(const QString &source, const QTextDocument *rendered) {
         }
     };
     // Formulas and drawings know their source text; a picture is the next ![...](...).
-    auto object = [&](int r, const QTextCharFormat &format, const QTextBlock &block) {
-        QString key = rendered->frameAt(block.position())->frameFormat().stringProperty(QTextFormat::UserProperty);
+    auto object = [&](int r, const QTextCharFormat &format) {
+        QString key = format.stringProperty(QTextFormat::UserProperty);
         key.replace(QChar::ParagraphSeparator, '\n');
         if (key.isEmpty()) {
             key = format.stringProperty(QTextFormat::ImageAltText).replace(QChar::LineSeparator, '\n');
@@ -90,8 +91,8 @@ void SourceMap::build(const QString &source, const QTextDocument *rendered) {
             return;
         int end = s + from + int(key.size());
         if (key == "![") {
-            const int label = source.indexOf("](", end);
-            end = label < 0 || label > end + 2048 ? -1 : closing(label + 1);
+            const int label = int(QStringView(source).sliced(end, qMin(n - end, 2050)).indexOf(u"]("));
+            end = label < 0 || label > 2048 ? -1 : closing(end + label + 1);
             if (end < 0)
                 return;
         }
@@ -101,13 +102,12 @@ void SourceMap::build(const QString &source, const QTextDocument *rendered) {
     };
 
     for (auto block = rendered->begin(); block.isValid(); block = block.next()) {
-        // Backend moves fenced code into a frame that keeps the language; nested code keeps its block format.
+        // Code keeps its block format, also where Backend replaced a drawing's text with the image.
         const auto format = block.blockFormat();
-        if (format.hasProperty(QTextFormat::BlockCodeLanguage) || format.hasProperty(QTextFormat::BlockCodeFence)
-            || rendered->frameAt(block.position())->frameFormat().hasProperty(QTextFormat::BlockCodeLanguage)) {
+        if (format.hasProperty(QTextFormat::BlockCodeLanguage) || format.hasProperty(QTextFormat::BlockCodeFence)) {
             // Skip fence lines before each code line, unless the line is the code itself.
             for (QRegularExpressionMatch m; (m = fence.match(source, s, QRegularExpression::NormalMatch, anchored)).hasMatch()
-                                            && m.capturedView(1) != block.text();)
+                                            && m.capturedView(1) != block.text() && m.capturedView(2) != block.text();)
                 s = int(m.capturedEnd());
         } else if (s < n) {
             s = int(prefix.match(source, s, QRegularExpression::NormalMatch, anchored).capturedEnd());
@@ -118,7 +118,7 @@ void SourceMap::build(const QString &source, const QTextDocument *rendered) {
             const auto text = part.text();
             for (int i = 0; i < text.size(); ++i) {
                 if (text[i] == QChar::ObjectReplacementCharacter)
-                    object(part.position() + i, part.charFormat(), block);
+                    object(part.position() + i, part.charFormat());
                 else
                     match(part.position() + i, text[i], first);
                 first = first && spacing(text[i]);
