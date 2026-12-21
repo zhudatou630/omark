@@ -184,7 +184,11 @@ void SourceEdit::setColors(const QVariantMap &colors) {
     m_muted = {};
     m_muted.setForeground(muted);
     m_code = {};
-    m_code.setForeground(color("green"));
+    // Large fenced blocks should not compete with headings and links.
+    const auto green = color("green"), ink = color("foreground");
+    m_code.setForeground(QColor::fromRgbF((green.redF() + ink.redF()) / 2,
+                                         (green.greenF() + ink.greenF()) / 2,
+                                         (green.blueF() + ink.blueF()) / 2));
     m_link = {};
     m_link.setForeground(color("blue"));
     refresh();

@@ -37,12 +37,6 @@ void importMarkdown(QTextDocument &doc, QString text) {
     }
 }
 
-// New files have no path and start as Markdown.
-bool isMarkdown(const QString &path) {
-    static const QStringList suffixes{"md", "markdown", "mdown", "mkd", "mdx"};
-    return path.isEmpty() || suffixes.contains(QFileInfo(path).suffix().toLower());
-}
-
 struct ReadResult {
     QString source;
     QString error;
@@ -67,7 +61,7 @@ ReadResult readFile(const QString &path, const QByteArray &known) {
     const auto source = QString::fromUtf8(bytes);
     if (const auto error = SourceFile::sizeError(bytes.size(), source); !error.isEmpty())
         return {{}, error};
-    const bool render = isMarkdown(path) && bytes.size() <= SourceFile::normalBytes;
+    const bool render = SourceFile::isMarkdown(path) && bytes.size() <= SourceFile::normalBytes;
     return {source, {}, render ? prepareMarkdown(source, path) : MarkdownAssets{}, bytes};
 }
 
@@ -294,11 +288,11 @@ void Backend::newFile() {
 }
 
 bool Backend::markdown() const {
-    return !m_large && isMarkdown(m_file.path);
+    return !m_large && SourceFile::isMarkdown(m_file.path);
 }
 
 bool Backend::largeMarkdown() const {
-    return m_large && isMarkdown(m_file.path);
+    return m_large && SourceFile::isMarkdown(m_file.path);
 }
 
 bool Backend::longLines() const {
@@ -346,6 +340,13 @@ bool Backend::attach(QQuickTextDocument *target, const QVariantMap &colors) {
 
 void Backend::recolor(const QVariantMap &colors) {
     if (m_editor) m_editor->setColors(colors);
+}
+
+QString Backend::cursorLocation(int position) const {
+    if (!m_editor) return {};
+    const auto block = m_editor->document()->findBlock(position);
+    if (!block.isValid()) return {};
+    return QString::number(block.blockNumber() + 1) + ':' + QString::number(position - block.position() + 1);
 }
 
 QPoint Backend::editKey(int position, int start, int end, int key, int modifiers) {
@@ -406,7 +407,7 @@ void Backend::preparePreview() {
         return;
     }
     // Unsaved Markdown can cross the preview limit in either direction (including undo).
-    if (isMarkdown(m_file.path)) {
+    if (SourceFile::isMarkdown(m_file.path)) {
         const bool large = modified()
             ? source.size() > SourceFile::normalBytes / 3 && source.toUtf8().size() > SourceFile::normalBytes
             : m_file.bytes.size() > SourceFile::normalBytes;

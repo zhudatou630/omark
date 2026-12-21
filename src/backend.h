@@ -62,6 +62,7 @@ public:
     Q_INVOKABLE QString editorText() const;
     Q_INVOKABLE bool attach(QQuickTextDocument *target, const QVariantMap &colors);
     Q_INVOKABLE void recolor(const QVariantMap &colors);
+    Q_INVOKABLE QString cursorLocation(int position) const;
     Q_INVOKABLE QPoint editKey(int position, int start, int end, int key, int modifiers);
     Q_INVOKABLE int mapPosition(QQuickTextDocument *body, int pos, bool toSource);
     Q_INVOKABLE void preparePreview();

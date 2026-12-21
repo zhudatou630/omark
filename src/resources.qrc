@@ -5,11 +5,13 @@
         <file>TabStrip.qml</file>
         <file>Editor.qml</file>
         <file>FileList.qml</file>
+        <file>Home.qml</file>
         <file>SmoothPage.qml</file>
         <file alias="omark.svg">../share/omark.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/zh.json">i18n/zh.json</file>
-        <file alias="i18n/ar.json">i18n/ar.json</file>
-        <file alias="i18n/da.json">i18n/da.json</file>
+        <file>IconButton.qml</file>
+        <file>Panel.qml</file>
+        <file>PrimaryButton.qml</file>
     </qresource>
 </RCC>

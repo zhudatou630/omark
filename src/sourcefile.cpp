@@ -8,6 +8,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// New files have no path and start as Markdown.
+bool SourceFile::isMarkdown(const QString &path) {
+    static const QStringList suffixes{"md", "markdown", "mdown", "mkd", "mdx"};
+    return path.isEmpty() || suffixes.contains(QFileInfo(path).suffix().toLower());
+}
+
 namespace {
 const QByteArray bom("\xEF\xBB\xBF");
 

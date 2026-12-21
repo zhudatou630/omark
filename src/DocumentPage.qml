@@ -18,7 +18,7 @@ FocusScope {
     readonly property string caption: (backend.modified ? "●  " : "") + (backend.name || "Omark")
     property bool editing: false
     readonly property bool starting: !loaded && backend.busy
-    property bool immersive: false
+    property alias immersive: immersiveAction.checked
     property bool peek: false
     onReadingOnlyChanged: peek = false
     readonly property bool readingOnly: immersive && loaded && !editing && !search.visible
@@ -33,7 +33,6 @@ FocusScope {
     property real returnX: 0
     property var afterSave: null
 
-    readonly property bool rtl: Application.layoutDirection === Qt.RightToLeft
     readonly property bool loaded: backend.name !== ""
     readonly property color surface: Qt.tint(theme.background, Qt.alpha(theme.foreground, 0.075))
     readonly property bool navigating: loaded && available && !editing && !search.visible && !outline.visible
@@ -43,6 +42,7 @@ FocusScope {
     readonly property bool canWrap: loaded && (editing || sourceView)
     readonly property int sourceWrap: !wordWrap ? TextEdit.NoWrap : backend.longLines ? TextEdit.WrapAnywhere : TextEdit.Wrap
     readonly property int zoom: tabs.zoom
+    readonly property real columnWidth: Math.min(width - Math.min(80, width * 0.1), Math.max(11, theme.textSize + 5 + zoom) * 45)
 
     function display(reset: bool) {
         const fraction = reset ? 0 : page.contentY / Math.max(1, page.contentHeight - page.height)
@@ -50,7 +50,7 @@ FocusScope {
         if (reset) page.contentX = 0
         if (sourceView && reset) body.reflow()
         backend.render(body.textDocument, raw, surface, (!theme.light && theme.colors.bright_blue) || theme.colors.blue, theme.colors)
-        if (search.visible && !editing) search.refresh()
+        if (search.visible && !editing) search.refresh(search.current)
         page.scrollTo(fraction * (page.contentHeight - page.height))
     }
 
@@ -177,7 +177,7 @@ FocusScope {
         if (x < view.contentX + 16 || x > view.contentX + view.width - 32)
             view.contentX = Math.max(0, Math.min(view.contentWidth - view.width, x - view.width / 3))
     }
-    function toggleWrap() {
+    function setWrap(wrap: bool) {
         const view = editing ? editor.item : page
         const top = editing ? 0 : body.y
         let pos = field.cursorPosition
@@ -187,7 +187,7 @@ FocusScope {
             pos = field.positionAt(view.contentX + (editing ? field.leftPadding : 1), view.contentY - top + 36)
         const offset = field.positionToRectangle(pos).y - view.contentY
         returnY = -1
-        wordWrap = !wordWrap
+        wordWrap = wrap
         view.contentX = 0
         view.scrollTo(field.positionToRectangle(pos).y - offset)
         revealColumn(pos)
@@ -227,6 +227,7 @@ FocusScope {
         function onConfirmOpen(url: url) { win.guard(() => backend.open(url, true)) }
         function onCanceled() { win.afterSave = null }
         function onSaved() {
+            if (!win.afterSave && win.active) saved.restart()
             if (!backend.markdown) win.raw = false
             library.visit(backend.path)
             const next = win.afterSave
@@ -249,6 +250,7 @@ FocusScope {
             if (win.active) page.forceActiveFocus()
         }
         function onLoaded() {
+            saved.stop()
             win.target = ""
             win.wordWrap = true
             win.editing = false
@@ -280,6 +282,9 @@ FocusScope {
     }
     Connections {
         target: theme
+        function onSaveFailed(reason: string) {
+            if (win.active) { message.text = reason; error.open() }
+        }
         function onChanged() {
             if (!win.active) { win.staleTheme = true; return }
             backend.recolor(theme.colors)
@@ -287,22 +292,84 @@ FocusScope {
         }
     }
 
-    Shortcut { sequence: "Ctrl+P"; enabled: win.available; onActivated: win.showFiles() }
-    Shortcut { sequence: "Ctrl+D"; enabled: win.available && backend.path !== ""; onActivated: library.toggle(backend.path, false) }
-    Shortcut { sequence: "Ctrl+Shift+D"; enabled: win.available || (win.active && quick.opened); onActivated: win.addFolder() }
-    Shortcut { sequence: "F11"; enabled: win.loaded && !win.editing && win.available; onActivated: win.immersive = !win.immersive }
+    // Keep shortcuts on the page even when their only visible control is in the lazy menu.
+    component ToolAction: Action {
+        id: command
+        required property string label
+        required property string keys
+        text: label + "  " + keys
+        readonly property Shortcut hotkey: Shortcut {
+            sequence: command.keys
+            enabled: command.enabled
+            onActivated: command.trigger()
+        }
+    }
+    ToolAction {
+        id: openAction
+        label: qsTr("Open file")
+        keys: "Ctrl+O"
+        enabled: win.available
+        onTriggered: { Qt.inputMethod.commit(); backend.choose() }
+    }
+    ToolAction {
+        id: filesAction
+        label: qsTr("Quick open")
+        keys: "Ctrl+P"
+        enabled: win.available
+        onTriggered: win.showFiles()
+    }
+    ToolAction {
+        id: favoriteAction
+        label: win.starred ? qsTr("Remove favorite") : qsTr("Add favorite")
+        keys: "Ctrl+D"
+        enabled: win.available && backend.path !== ""
+        onTriggered: library.toggle(backend.path, false)
+    }
+    ToolAction {
+        id: outlineAction
+        label: qsTr("Outline")
+        keys: "Ctrl+B"
+        enabled: win.available && !win.editing && backend.outline.length > 0 && !search.visible
+        onTriggered: outline.visible ? outline.close() : outline.open()
+    }
+    ToolAction {
+        id: findAction
+        label: qsTr("Find in document")
+        keys: "Ctrl+F"
+        enabled: win.available && win.loaded
+        onTriggered: { outline.close(); search.show() }
+    }
+    ToolAction {
+        id: wrapAction
+        label: qsTr("Word wrap")
+        keys: "Alt+Z"
+        enabled: win.available && win.canWrap
+        checkable: true
+        checked: win.wordWrap
+        onTriggered: win.setWrap(checked)
+    }
+    ToolAction {
+        id: immersiveAction
+        label: qsTr("Immersive reading")
+        keys: "F11"
+        enabled: win.available && win.loaded && !win.editing
+        checkable: true
+    }
+
+    Shortcut { sequence: "Ctrl+Shift+D"; enabled: win.available; onActivated: win.addFolder() }
     Shortcut { sequence: "Escape"; enabled: win.readingOnly && win.navigating; onActivated: win.immersive = false }
 
-    Shortcut { sequence: "Ctrl+O"; enabled: win.available; onActivated: { Qt.inputMethod.commit(); backend.choose() } }
     Shortcut { sequence: "Ctrl+S"; enabled: win.available && win.loaded; onActivated: win.save(false) }
     Shortcut { sequence: "Ctrl+Shift+S"; enabled: win.available && win.loaded; onActivated: win.save(true) }
     Shortcut { sequence: "Ctrl+E"; enabled: win.available && win.loaded; onActivated: win.toggleEdit() }
-    Shortcut { sequence: "Alt+Z"; enabled: win.canWrap && win.available; onActivated: win.toggleWrap() }
     Shortcut { sequence: "Ctrl+U"; enabled: backend.markdown && win.available && win.loaded && !win.editing; onActivated: win.toggleSource() }
-    Shortcut { sequence: "Ctrl+F"; enabled: win.loaded && win.available; onActivated: { outline.close(); search.show() } }
     Shortcut { sequence: "Escape"; enabled: win.active && search.visible && !query.activeFocus; onActivated: search.close() }
-    Shortcut { sequence: "Ctrl+B"; enabled: win.available && !win.editing && backend.outline.length > 0 && !search.visible; onActivated: outline.visible ? outline.close() : outline.open() }
-    Shortcut { sequences: win.editing || !win.loaded ? ["F1"] : ["F1", "Ctrl+?", "?"]; enabled: win.active && !quick.visible && !query.activeFocus && !unsaved.visible; onActivated: help.visible ? help.close() : help.open() }
+    Shortcut {
+        id: showHelp
+        sequences: win.editing || !win.loaded ? ["F1", "Ctrl+?"] : ["F1", "Ctrl+?", "?"]
+        enabled: win.available && !query.activeFocus
+        onActivated: help.open()
+    }
 
     Shortcut { enabled: win.navigating; sequences: ["Down", "J"]; onActivated: page.scrollBy(40) }
     Shortcut { enabled: win.navigating; sequences: ["Up", "K"]; onActivated: page.scrollBy(-40) }
@@ -311,30 +378,8 @@ FocusScope {
     Shortcut { enabled: win.navigating; sequence: "Home"; onActivated: page.scrollTo(0) }
     Shortcut { enabled: win.navigating; sequence: "End"; onActivated: page.scrollTo(page.contentHeight) }
 
-    component ActionButton: ToolButton {
-        id: actionButton
-        required property string glyph
-        implicitWidth: 38
-        implicitHeight: 36
-        Accessible.name: text
-        ToolTip.visible: hovered
-        ToolTip.text: text
-        ToolTip.delay: 450
-        Material.roundedScale: theme.radius
-        contentItem: Label {
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            font.family: "JetBrainsMono Nerd Font"
-            font.pixelSize: 16
-            text: actionButton.glyph
-            color: actionButton.checked ? theme.accent : theme.foreground
-        }
-    }
-
     Item {
         anchors.fill: parent
-        LayoutMirroring.enabled: win.rtl
-        LayoutMirroring.childrenInherit: true
 
         HoverHandler {
             enabled: win.readingOnly
@@ -357,48 +402,37 @@ FocusScope {
             id: bar
             objectName: "toolbar"
             z: 2
-            visible: !search.visible && (!win.readingOnly || win.peek || outline.visible)
-            height: 44
+            // Keep the document, mode switch and Save reachable even in a narrow tile.
+            readonly property bool compact: win.width < 640 + Math.max(0, theme.textSize - 16) * 10
+            // The home page already offers Open and New when there is no history.
+            readonly property bool bare: !win.loaded && !win.starting && library.entries.length === 0
+            visible: !search.visible && (!win.readingOnly || win.peek || outline.visible || moreButton.menu?.visible === true)
+            height: Math.max(44, implicitHeight + 8)
             anchors { left: parent.left; right: parent.right; margins: 10 }
             spacing: 2
-            ActionButton {
+            IconButton {
                 objectName: "open"
+                visible: !bar.compact && !bar.bare
                 glyph: "\uf07c"
-                text: qsTr("Open file") + "  Ctrl+O"
-                enabled: !backend.busy
-                onClicked: { Qt.inputMethod.commit(); backend.choose() }
+                action: openAction
             }
-            ActionButton {
-                visible: tabs.count === 1 && (!win.loaded || win.width >= 580)
-                glyph: "\uf067"
-                text: qsTr("New") + "  Ctrl+N"
-                enabled: !backend.busy
-                onClicked: tabs.newFile()
-            }
-            ActionButton {
-                visible: win.loaded
-                glyph: "\uf017"
-                text: qsTr("Quick open") + "  Ctrl+P"
-                onClicked: win.showFiles()
-            }
-            ActionButton {
-                visible: !win.editing && backend.outline.length > 0
+            IconButton {
+                visible: !win.canWrap && backend.outline.length > 0 && !bar.compact
                 glyph: "\uf03a"
-                text: qsTr("Outline") + "  Ctrl+B"
-                onClicked: outline.open()
+                action: outlineAction
+            }
+            IconButton {
+                objectName: "wordWrap"
+                visible: win.canWrap && !bar.compact
+                glyph: "\ueb80"
+                action: wrapAction
+                focusPolicy: Qt.NoFocus
             }
             Item {
                 id: tabHost
                 visible: tabs.count > 1
                 Layout.fillWidth: true
-                Layout.preferredHeight: 34
-            }
-            ActionButton {
-                visible: tabs.count > 1
-                glyph: "\uf067"
-                text: qsTr("New tab") + "  Ctrl+T"
-                enabled: win.available
-                onClicked: tabs.addPage()
+                Layout.preferredHeight: Math.max(34, Math.ceil(theme.textSize * 2.6))
             }
             Label {
                 visible: tabs.count === 1
@@ -408,55 +442,132 @@ FocusScope {
                 font.pixelSize: theme.textSize + 1
                 elide: Text.ElideMiddle
             }
-            ActionButton {
-                visible: backend.path !== "" && win.width >= 450
-                glyph: win.starred ? "\uf005" : "\uf006"
-                text: (win.starred ? qsTr("Remove favorite") : qsTr("Add favorite")) + "  Ctrl+D"
-                onClicked: library.toggle(backend.path, false)
-            }
-            ActionButton {
-                visible: win.loaded && !win.editing && win.width >= 580
-                glyph: win.immersive ? "\uf066" : "\uf065"
-                text: qsTr("Immersive reading") + "  F11"
-                onClicked: win.immersive = !win.immersive
-            }
-            ActionButton {
-                objectName: "wordWrap"
-                visible: win.canWrap && win.width >= 580
-                enabled: !backend.busy
-                glyph: "↩"
-                text: qsTr("Word wrap") + "  Alt+Z"
-                checked: win.wordWrap
-                Accessible.checkable: true
-                Accessible.checked: win.wordWrap
-                focusPolicy: Qt.NoFocus
-                onClicked: win.toggleWrap()
-            }
-            ActionButton {
-                visible: win.loaded
-                glyph: "\uf002"
-                text: qsTr("Find in document") + "  Ctrl+F"
-                onClicked: search.show()
-            }
-            ActionButton {
-                visible: win.loaded
+            IconButton {
+                visible: tabs.count > 1 && !bar.compact
+                glyph: "\uf067"
+                text: qsTr("New tab") + "  Ctrl+T"
                 enabled: win.available
-                glyph: win.editing ? "\uf02d" : "\uf040"
-                text: (win.editing ? qsTr("Read") : qsTr("Edit source")) + "  Ctrl+E"
-                onClicked: win.toggleEdit()
+                onClicked: tabs.addPage()
             }
-            ActionButton {
-                visible: win.editing || backend.modified
+            IconButton {
+                visible: win.loaded && (backend.modified || !backend.path)
                 enabled: !backend.busy
                 glyph: "\uf0c7"
                 text: qsTr("Save") + "  Ctrl+S"
                 onClicked: win.save(false)
             }
-            ActionButton {
-                visible: win.width >= 450 || !win.loaded
-                glyph: "\uf059"
-                text: qsTr("Shortcuts") + "  F1"
-                onClicked: help.open()
+            IconButton {
+                visible: win.raw && !win.editing
+                glyph: "\uf121"
+                checked: true
+                text: qsTr("Read-only source") + "  Ctrl+U"
+                onClicked: win.toggleSource()
+            }
+            IconButton {
+                visible: win.loaded && !bar.compact
+                glyph: "\uf002"
+                action: findAction
+            }
+            IconButton {
+                objectName: "editMode"
+                visible: win.loaded
+                enabled: win.available
+                glyph: "\uf040"
+                checked: win.editing
+                Accessible.checkable: true
+                Accessible.checked: win.editing
+                text: (win.editing ? qsTr("Read") : qsTr("Edit source")) + "  Ctrl+E"
+                ToolTip.text: text + (hovered && win.editing ? "   ·   " + backend.cursorLocation(win.field.cursorPosition) : "")
+                onClicked: win.toggleEdit()
+            }
+            IconButton {
+                id: appearanceButton
+                objectName: "appearance"
+                focusPolicy: Qt.TabFocus
+                visible: !bar.compact
+                glyph: theme.mode === "system" ? "\uf042" : theme.light ? "\uf185" : "\uf186"
+                text: qsTr("Appearance") + "  Ctrl+Shift+L"
+                onClicked: tabs.showAppearance(appearanceButton)
+            }
+            IconButton {
+                id: moreButton
+                objectName: "more"
+                focusPolicy: Qt.TabFocus
+                property Menu menu: null
+                glyph: "\uf142"
+                text: qsTr("More")
+                onClicked: {
+                    if (!menu) menu = moreMenu.createObject(moreButton)
+                    menu.open()
+                }
+                component OverflowItem: MenuItem {
+                    height: visible ? implicitHeight : 0
+                    enabled: visible && (action ? action.enabled : !backend.busy)
+                }
+                Component {
+                    id: moreMenu
+                    Menu {
+                        id: more
+                        // Let the overflow menu release keyboard focus before opening the next one.
+                        property bool showAppearance: false
+                        onClosed: {
+                            if (showAppearance) tabs.showAppearance(moreButton)
+                            showAppearance = false
+                        }
+                        y: moreButton.height
+                        x: moreButton.width - width
+                        width: Math.min(win.width - 20, Math.max(260, implicitWidth))
+                        background: Rectangle { color: theme.background; border.color: theme.colors.selection; radius: theme.radius }
+                        // Stays below the bar in short windows; the Material list scrolls past this height.
+                        height: Math.min(implicitHeight, win.height - bar.height - 8)
+                        Material.roundedScale: theme.radius
+                        // Instantiator objects go first, so the tab list sits above the actions.
+                        // Only while shown, so other tabs' menus do not rebuild as tabs open.
+                        Instantiator {
+                            model: more.visible && bar.compact && tabs.count > 1 ? tabs.pages : []
+                            delegate: MenuItem {
+                                required property var modelData
+                                text: modelData.loaded ? modelData.caption : modelData.starting ? qsTr("Opening…") : qsTr("Home")
+                                font.bold: modelData === tabs.current
+                                enabled: tabs.available
+                                onTriggered: tabs.activate(modelData)
+                            }
+                            onObjectAdded: (index, object) => more.insertItem(index, object)
+                            onObjectRemoved: (index, object) => more.removeItem(object)
+                        }
+                        MenuSeparator { visible: bar.compact && tabs.count > 1; height: visible ? implicitHeight : 0 }
+                        OverflowItem {
+                            visible: bar.compact && !bar.bare
+                            action: openAction
+                        }
+                        OverflowItem {
+                            visible: !bar.bare
+                            text: qsTr("New") + "  Ctrl+N"
+                            onTriggered: tabs.newFile()
+                        }
+                        OverflowItem {
+                            visible: bar.compact || tabs.count === 1
+                            text: qsTr("New tab") + "  Ctrl+T"
+                            onTriggered: tabs.addPage()
+                        }
+                        OverflowItem { action: filesAction; visible: win.loaded }
+                        OverflowItem { action: outlineAction; visible: bar.compact && !win.editing && backend.outline.length > 0 }
+                        OverflowItem { action: findAction; visible: bar.compact && win.loaded }
+                        OverflowItem { objectName: "moreWrap"; action: wrapAction; visible: bar.compact && win.canWrap }
+                        OverflowItem { action: immersiveAction; visible: win.loaded && !win.editing }
+                        OverflowItem { action: favoriteAction; visible: backend.path !== "" }
+                        OverflowItem {
+                            visible: bar.compact
+                            objectName: "moreAppearance"
+                            text: qsTr("Appearance") + "  Ctrl+Shift+L"
+                            onTriggered: more.showAppearance = true
+                        }
+                        OverflowItem {
+                            text: qsTr("Shortcuts") + "  F1"
+                            onTriggered: help.open()
+                        }
+                    }
+                }
             }
         }
         RowLayout {
@@ -486,12 +597,12 @@ FocusScope {
                 if (!win.editing) body.deselect()
                 if (win.active) (win.editing ? win.field : page).forceActiveFocus()
             }
-            function refresh() {
+            function refresh(index = 0) {
                 stale = false
                 matches = backend.matches(win.field.textDocument, query.text)
-                current = -1
+                current = Math.min(Math.max(0, index), matches.length - 1)
                 if (!matches.length) win.field.deselect()
-                else step(1)
+                else step(0)
             }
             function step(delta: int) {
                 if (stale) {
@@ -512,7 +623,7 @@ FocusScope {
                 objectName: "query"
                 Layout.fillWidth: true
                 Layout.minimumWidth: 60
-                Layout.preferredHeight: 36
+                Layout.preferredHeight: bar.height - 8
                 placeholderText: qsTr("Find in document")
                 Accessible.name: placeholderText
                 Material.roundedScale: theme.radius
@@ -526,21 +637,21 @@ FocusScope {
                 text: search.stale ? "…" : (search.current + 1) + " / " + search.matches.length
                 color: search.matches.length ? theme.foreground : theme.colors.red
             }
-            ActionButton {
+            IconButton {
                 glyph: "\uf106"
                 text: qsTr("Previous match") + "  Shift+Enter"
                 enabled: search.stale || search.matches.length > 0
                 focusPolicy: Qt.NoFocus
                 onClicked: search.step(-1)
             }
-            ActionButton {
+            IconButton {
                 glyph: "\uf107"
                 text: qsTr("Next match") + "  Enter"
                 enabled: search.stale || search.matches.length > 0
                 focusPolicy: Qt.NoFocus
                 onClicked: search.step(1)
             }
-            ActionButton {
+            IconButton {
                 glyph: "\uf00d"
                 text: qsTr("Close") + "  Esc"
                 onClicked: search.close()
@@ -549,7 +660,7 @@ FocusScope {
         Popup {
             id: outline
             objectName: "outline"
-            x: win.rtl ? win.width - width - 10 : 10
+            x: 10
             y: bar.height
             width: Math.min(320, win.width - 20)
             height: Math.min(win.height - bar.height - 12, headings.contentHeight + 16)
@@ -635,7 +746,7 @@ FocusScope {
                 ToolButton {
                     id: disclosure
                     objectName: "frontmatter"
-                    height: 32
+                    height: Math.max(32, theme.textSize + 16)
                     checkable: true
                     text: (checked ? "▾  " : "▸  ") + qsTr("Document metadata")
                     font.pixelSize: theme.textSize
@@ -678,7 +789,7 @@ FocusScope {
                 x: wrapMode === TextEdit.NoWrap ? 16 : Math.max(16, (page.width - width) / 2)
                 y: metadata.visible ? metadata.y + metadata.height + 12 : 30
                 readonly property int textSize: Math.max(11, theme.textSize + (win.sourceView ? 3 : 5) + win.zoom)
-                readonly property real columnWidth: Math.min(page.width - Math.min(80, page.width * 0.1), textSize * 45)
+                readonly property real columnWidth: win.columnWidth
                 onColumnWidthChanged: Qt.callLater(reflow)
                 onTextSizeChanged: Qt.callLater(reflow)
                 Component.onCompleted: reflow()
@@ -698,7 +809,7 @@ FocusScope {
                 persistentSelection: search.visible
                 wrapMode: win.sourceView ? win.sourceWrap : TextEdit.Wrap
                 textFormat: TextEdit.RichText
-                font.family: win.sourceView ? "monospace" : "Sarasa UI SC"
+                font.family: win.sourceView ? "monospace" : Qt.application.font.family
                 color: theme.foreground
                 selectionColor: theme.colors.selection
                 selectedTextColor: theme.foreground
@@ -737,7 +848,7 @@ FocusScope {
                                 font.pixelSize: theme.textSize
                                 font.family: "monospace"
                             }
-                            ActionButton {
+                            IconButton {
                                 objectName: "copyCode"
                                 anchors.right: parent.right
                                 height: parent.height
@@ -789,34 +900,18 @@ FocusScope {
             text: backend.busy || win.starting ? qsTr("Opening…") : qsTr("Empty file")
             font.pixelSize: theme.textSize + 5
         }
-        ColumnLayout {
+        Loader {
+            id: home
             anchors.centerIn: page
             width: Math.min(640, page.width - 44)
             height: Math.min(580, page.height - 44)
             visible: !win.loaded && !win.starting
-            spacing: 14
-            Loader {
-                id: home
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                active: parent.visible
-                sourceComponent: FileList {
-                    onChosen: entry => win.chooseEntry(entry)
-                    onAddFolder: win.addFolder()
-                }
-            }
-            RowLayout {
-                Layout.alignment: Qt.AlignHCenter
-                Button {
-                    text: qsTr("Open file") + "  Ctrl+O"
-                    Material.roundedScale: theme.radius
-                    onClicked: backend.choose()
-                }
-                Button {
-                    text: qsTr("New") + "  Ctrl+N"
-                    Material.roundedScale: theme.radius
-                    onClicked: tabs.newFile()
-                }
+            active: visible
+            sourceComponent: Home {
+                onChosen: entry => win.chooseEntry(entry)
+                onAddFolder: win.addFolder()
+                onOpenFile: openAction.trigger()
+                onNewFile: tabs.newFile()
             }
         }
         Loader {
@@ -824,7 +919,22 @@ FocusScope {
             anchors.fill: page
             active: false
             visible: win.editing
-            sourceComponent: Editor { backend: win.backend; zoom: win.zoom; searching: search.visible; sourceWrap: win.sourceWrap }
+            sourceComponent: Editor {
+                backend: win.backend
+                zoom: win.zoom
+                columnWidth: win.columnWidth
+                searching: search.visible
+                sourceWrap: win.sourceWrap
+            }
+        }
+        Timer { id: saved; interval: 1200 }
+        Label {
+            objectName: "saveFeedback"
+            anchors { bottom: parent.bottom; bottomMargin: 12; horizontalCenter: parent.horizontalCenter }
+            visible: saved.running && !backend.modified
+            text: qsTr("Saved")
+            padding: 8
+            background: Rectangle { color: theme.background; border.color: theme.colors.selection; radius: theme.radius }
         }
         DropArea {
             anchors.fill: parent
@@ -869,7 +979,7 @@ FocusScope {
                 cursorShape: Qt.PointingHandCursor
                 onClicked: lightbox.close()
             }
-            ActionButton {
+            IconButton {
                 anchors { right: parent.right; top: parent.top; margins: 8 }
                 glyph: "\uf00d"
                 text: qsTr("Close") + "  Esc"
@@ -878,23 +988,11 @@ FocusScope {
             }
         }
     }
-    component Panel: Popup {
-        anchors.centerIn: Overlay.overlay
-        modal: true
-        Overlay.modal: Rectangle { color: "#60000000" }
-        focus: true
-        padding: 20
-        background: Rectangle {
-            color: theme.background
-            border.color: theme.colors.selection
-            radius: theme.radius
-        }
-    }
     Panel {
         id: quick
         objectName: "quickOpen"
-        width: Math.min(640, win.width - 24)
-        height: Math.min(480, win.height - 32)
+        implicitWidth: 640
+        implicitHeight: 480
         padding: 12
         contentItem: Loader {
             id: recent
@@ -905,35 +1003,63 @@ FocusScope {
                 onAddFolder: win.addFolder()
             }
         }
+        Shortcut { sequence: "Ctrl+Shift+D"; enabled: quick.opened; onActivated: win.addFolder() }
         onOpened: recent.item.start()
     }
     Panel {
         id: unsaved
         objectName: "unsaved"
+        padding: 12
+        // Leave room for the title, filename and up to three rows of actions.
+        font.pixelSize: Math.max(1, Math.min(theme.textSize + 1, Math.floor(maxHeight / 10)))
         property var action
         property var continuation: null
+        // Focus starts on Save, never Discard: a stray key press can't throw edits away; Esc cancels.
+        onOpened: confirmSave.forceActiveFocus(Qt.TabFocusReason)
         onClosed: {
             const next = continuation
             continuation = null
             if (next) next()
         }
-        ColumnLayout {
-            Label { text: qsTr("Save changes?"); font.bold: true }
+        contentItem: ColumnLayout {
+            spacing: 8
+            Label { Layout.fillWidth: true; text: qsTr("Save changes?"); font.bold: true; wrapMode: Text.Wrap }
             Label {
-                Layout.maximumWidth: win.width - 80
+                Layout.fillWidth: true
                 textFormat: Text.PlainText
                 text: backend.name
                 elide: Text.ElideMiddle
             }
-            RowLayout {
-                Button { text: qsTr("Cancel"); onClicked: unsaved.close() }
+            GridLayout {
+                Layout.alignment: Qt.AlignRight
+                Layout.topMargin: 8
+                columnSpacing: 8
+                rowSpacing: 4
+                readonly property real pairWidth: cancel.implicitWidth + discard.implicitWidth + columnSpacing
+                readonly property real room: unsaved.maxWidth - unsaved.leftPadding - unsaved.rightPadding
+                columns: pairWidth + columnSpacing + confirmSave.implicitWidth <= room ? 3 : pairWidth <= room ? 2 : 1
                 Button {
-                    objectName: "discard"
-                    text: qsTr("Discard")
-                    onClicked: { unsaved.continuation = unsaved.action; unsaved.close() }
+                    id: cancel
+                    objectName: "cancel"
+                    text: qsTr("Cancel")
+                    flat: true
+                    Material.roundedScale: theme.radius
+                    onClicked: unsaved.close()
                 }
                 Button {
+                    id: discard
+                    objectName: "discard"
+                    text: qsTr("Discard")
+                    flat: true
+                    Material.foreground: theme.colors.red
+                    Material.roundedScale: theme.radius
+                    onClicked: { unsaved.continuation = unsaved.action; unsaved.close() }
+                }
+                PrimaryButton {
+                    id: confirmSave
                     objectName: "confirmSave"
+                    Layout.columnSpan: parent.columns === 2 ? 2 : 1
+                    Layout.fillWidth: parent.columns < 3
                     text: qsTr("Save")
                     onClicked: {
                         unsaved.continuation = () => { win.afterSave = unsaved.action; win.save(false) }
@@ -946,45 +1072,102 @@ FocusScope {
     Panel {
         id: error
         objectName: "error"
-        width: Math.min(win.width - 32, message.implicitWidth + 40)
-        contentItem: Label { id: message; textFormat: Text.PlainText; wrapMode: Text.Wrap }
+        onOpened: errorOk.forceActiveFocus(Qt.TabFocusReason)
+        contentItem: ColumnLayout {
+            spacing: 12
+            ScrollView {
+                id: errorScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                // Set by hand: the default follows contentWidth, which follows our width.
+                implicitWidth: Math.min(message.implicitWidth, 32 * error.font.pixelSize)
+                implicitHeight: message.implicitHeight
+                contentWidth: availableWidth
+                Label { id: message; width: errorScroll.availableWidth; textFormat: Text.PlainText; wrapMode: Text.Wrap }
+            }
+            PrimaryButton {
+                id: errorOk
+                Layout.alignment: Qt.AlignRight
+                text: qsTr("OK")
+                onClicked: error.close()
+            }
+        }
     }
     Panel {
         id: help
         objectName: "help"
-        ColumnLayout {
-            spacing: 10
-            LayoutMirroring.enabled: win.rtl
-            LayoutMirroring.childrenInherit: true
-            Repeater {
-                model: !help.visible ? [] : [
-                    ["Ctrl+N / Ctrl+O", qsTr("New") + " / " + qsTr("Open file")],
-                    ["Ctrl+T / Ctrl+W", qsTr("New tab") + " / " + qsTr("Close tab")],
-                    ["Ctrl+Tab / +Shift", qsTr("Next / previous tab")],
-                    ["Ctrl+1 … 9", qsTr("Switch tab")],
-                    ["Ctrl+P", qsTr("Quick open")],
-                    ["Ctrl+D / Ctrl+Shift+D", qsTr("Add favorite") + " / " + qsTr("Favorite folder")],
-                    ["Ctrl+E", qsTr("Edit source") + " / " + qsTr("Read")],
-                    ["Ctrl+S / Ctrl+Shift+S", qsTr("Save") + " / " + qsTr("Save as")],
-                    ...(win.editing ? [["Ctrl+Z / Ctrl+Shift+Z", qsTr("Undo / redo")]] : []),
-                    ...(!backend.markdown ? [] : win.editing
-                        ? [["Ctrl+B / I / K / `", qsTr("Bold, italic, link, code")]]
-                        : [["Ctrl+U", qsTr("View source")], ["Ctrl+B", qsTr("Outline")]]),
-                    ...(win.canWrap ? [["Alt+Z", qsTr("Word wrap")]] : []),
-                    ["Ctrl+F", qsTr("Find in document")],
-                    ["Ctrl + / − / 0", qsTr("Text size")],
-                    ...(win.editing ? [] : [["F11", qsTr("Immersive reading")],
-                                            ["J / K · ↓ / ↑", qsTr("Scroll")],
-                                            ["Space · PgUp / PgDn", qsTr("Turn page")],
-                                            ["Home / End", qsTr("Start / end")]]),
-                    [win.editing ? "F1" : "F1 · ? · Ctrl+?", qsTr("Shortcuts")],
-                    ["Ctrl+Q", qsTr("Quit")]
-                ]
-                delegate: RowLayout {
-                    required property var modelData
-                    spacing: 16
-                    Label { Layout.preferredWidth: 152; text: modelData[0]; color: theme.accent }
-                    Label { text: modelData[1] }
+        Shortcut { sequences: showHelp.sequences; enabled: help.opened; onActivated: help.close() }
+        readonly property bool reading: win.loaded && !win.editing
+        // Only what works in this tab right now; the home page has no document group.
+        // Each heading spans both columns of the shortcut grid.
+        readonly property var rows: !visible ? [] : [
+            [qsTr("Files"), [
+                ["Ctrl+N / " + openAction.keys, qsTr("New") + " / " + openAction.label],
+                [filesAction.keys, filesAction.label],
+                backend.path ? [favoriteAction.keys + " / Ctrl+Shift+D", favoriteAction.label + " / " + qsTr("Favorite folder")]
+                             : ["Ctrl+Shift+D", qsTr("Favorite folder")],
+                ...(win.loaded ? [["Ctrl+S / Ctrl+Shift+S", qsTr("Save") + " / " + qsTr("Save as")]] : [])
+            ]],
+            [qsTr("Tabs"), [
+                ["Ctrl+T / Ctrl+W", qsTr("New tab") + " / " + qsTr("Close tab")],
+                ["Ctrl+Tab / +Shift", qsTr("Next / previous tab")],
+                ["Ctrl+1 … 9", qsTr("Switch tab")]
+            ]],
+            ...(!reading ? [] : [[qsTr("Read"), [
+                ["Ctrl+E", qsTr("Edit source")],
+                ...(backend.markdown ? [["Ctrl+U", qsTr("View source")]] : []),
+                ...(backend.outline.length > 0 ? [[outlineAction.keys, outlineAction.label]] : []),
+                [findAction.keys, findAction.label],
+                ...(win.canWrap ? [[wrapAction.keys, wrapAction.label]] : []),
+                [immersiveAction.keys, immersiveAction.label],
+                ["J / K · ↓ / ↑", qsTr("Scroll")],
+                ["Space · PgUp / PgDn", qsTr("Turn page")],
+                ["Home / End", qsTr("Start / end")]
+            ]]]),
+            ...(!win.editing ? [] : [[qsTr("Editing"), [
+                ["Ctrl+E", qsTr("Read")],
+                ["Ctrl+Z / Ctrl+Shift+Z", qsTr("Undo / redo")],
+                ...(backend.markdown ? [["Ctrl+B / I / K / `", qsTr("Bold, italic, link, code")]] : []),
+                [findAction.keys, findAction.label],
+                ...(win.canWrap ? [[wrapAction.keys, wrapAction.label]] : [])
+            ]]]),
+            [qsTr("General"), [
+                ["Ctrl+Shift+L", qsTr("Appearance")],
+                ...(win.loaded ? [["Ctrl + / − / 0", qsTr("Text size")]] : []),
+                [reading ? "F1 · ? · Ctrl+?" : "F1 · Ctrl+?", qsTr("Shortcuts")],
+                ["Ctrl+Q", qsTr("Quit")]
+            ]]
+        ].reduce((cells, g) => cells.concat({text: g[0], head: true},
+                                            ...g[1].map(row => [{text: row[0], key: true}, {text: row[1]}])), [])
+        contentItem: ScrollView {
+            id: helpScroll
+            implicitWidth: Math.max(360, helpKeys.implicitWidth)
+            implicitHeight: helpKeys.implicitHeight
+            contentWidth: availableWidth
+            focus: true
+            Keys.onUpPressed: ScrollBar.vertical.decrease()
+            Keys.onDownPressed: ScrollBar.vertical.increase()
+            GridLayout {
+                id: helpKeys
+                width: helpScroll.availableWidth
+                // Narrow windows stack each description under its keys.
+                columns: help.maxWidth - 2 * help.padding >= 28 * help.font.pixelSize ? 2 : 1
+                columnSpacing: 24
+                rowSpacing: 6
+                Repeater {
+                    model: help.rows
+                    delegate: Label {
+                        required property var modelData
+                        required property int index
+                        Layout.columnSpan: modelData.head ? helpKeys.columns : 1
+                        Layout.topMargin: modelData.head && index > 0 ? 10 : 0
+                        Layout.leftMargin: helpKeys.columns === 1 && !modelData.head && !modelData.key ? 16 : 0
+                        Layout.fillWidth: !modelData.key || helpKeys.columns === 1
+                        text: modelData.text
+                        font.bold: !!modelData.head
+                        color: modelData.key ? theme.accent : theme.foreground
+                        wrapMode: Text.Wrap
+                    }
                 }
             }
         }

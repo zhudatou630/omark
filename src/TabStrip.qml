@@ -12,7 +12,9 @@ ListView {
     model: visible ? manager.pages : []
     currentIndex: -1
     readonly property int activeIndex: manager.index
-    readonly property real tabWidth: Math.max(108, Math.min(196, (width + spacing) / Math.max(1, count) - spacing))
+    readonly property int minimumTabWidth: 108
+    readonly property real tabWidth: width < 2 * minimumTabWidth + spacing ? width
+        : Math.max(minimumTabWidth, Math.min(196, (width + spacing) / Math.max(1, count) - spacing))
     onWidthChanged: Qt.callLater(reveal)
     onActiveIndexChanged: Qt.callLater(reveal)
     onCountChanged: Qt.callLater(reveal)
@@ -62,14 +64,14 @@ ListView {
             }
         }
         contentItem: Label {
-            text: tab.name
+            text: tab.name + (tab.modelData.loaded && tab.modelData.backend.busy ? "  …" : "")
             textFormat: Text.PlainText
             elide: Text.ElideMiddle
             verticalAlignment: Text.AlignVCenter
             font.pixelSize: theme.textSize
             color: theme.foreground
         }
-        ToolButton {
+        IconButton {
             id: closeButton
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
@@ -77,8 +79,8 @@ ListView {
             height: 28
             focusPolicy: Qt.NoFocus
             visible: tab.hovered || hovered || tab.selected || tab.modelData.backend.modified
-            text: tab.modelData.backend.modified && !hovered ? "●" : "×"
-            Accessible.name: qsTr("Close tab") + ": " + tab.name
+            glyph: tab.modelData.backend.modified && !hovered ? "●" : "×"
+            text: qsTr("Close tab") + ": " + tab.name
             onClicked: strip.manager.closePage(tab.modelData)
         }
     }

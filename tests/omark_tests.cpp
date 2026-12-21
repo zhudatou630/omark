@@ -487,6 +487,11 @@ class OmarkTests : public QObject {
         page->setProperty("contentY", 8100);
         const int before = topBlock();
         QVERIFY(before > 0);
+        const auto oldColor = window->color();
+        QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(window->color() != oldColor);
+        QCoreApplication::processEvents();
+        QCOMPARE(topBlock(), before);
         window->resize(580, 720);
         QTRY_VERIFY(body->width() < 580);
         QCOMPARE(topBlock(), before);
@@ -619,6 +624,9 @@ class OmarkTests : public QObject {
         auto *editPage = item(tab, "editPage");
         QVERIFY(editPage);
         QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
+        QCOMPARE(backend->cursorLocation(input->property("cursorPosition").toInt()), "1:1");
+        auto *editMode = item(tab, "editMode");
+        QVERIFY(editMode && editMode->property("checked").toBool());
         checkScrolling(window, editPage, true);
         QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
         QInputMethodEvent preedit("zhong", {});
@@ -635,6 +643,7 @@ class OmarkTests : public QObject {
         QVERIFY(!doc->toPlainText().contains("中文"));
         QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
         QTRY_VERIFY(doc->toPlainText().contains("中文"));
+        QVERIFY(!editMode->property("checked").toBool());
         QVERIFY(backend->modified());
         QVERIFY(page->property("contentY").toReal() > 0);
         QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
@@ -649,6 +658,7 @@ class OmarkTests : public QObject {
         QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
         auto *unsaved = popup(window, "unsaved");
         QTRY_VERIFY(unsaved->property("opened").toBool());
+        QTRY_COMPARE(window->activeFocusItem()->objectName(), "confirmSave");
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!unsaved->property("visible").toBool());
         QCOMPARE(tabCount(window), tabs);
@@ -656,6 +666,7 @@ class OmarkTests : public QObject {
         picker.url = QUrl::fromLocalFile(dir.filePath("copy.md"));
         QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
         QTRY_COMPARE(backend->name(), "copy.md");
+        QVERIFY(item(tab, "saveFeedback")->isVisible());
         QVERIFY(!backend->modified());
         QFile copy(picker.url.toLocalFile());
         QVERIFY(copy.open(QIODevice::ReadOnly));
@@ -836,6 +847,30 @@ private slots:
         QVERIFY(theme.light());
     }
 
+    void appearanceFollowsMatchingDesktopOnly() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("theme"));
+        const auto path = dir.filePath("theme/colors.toml");
+        QVERIFY(write(path, "mode=dark\nbackground=#112233\nbright_blue=#4444ee\n"));
+        Theme theme(dir.path());
+        QCOMPARE(theme.mode(), "system");
+        theme.setMode("dark");
+        QCOMPARE(theme.background(), QColor("#112233"));
+        theme.setMode("light");
+        QVERIFY(theme.light());
+        QVERIFY(theme.background().lightness() > theme.foreground().lightness());
+        QVERIFY(!theme.colors().contains("bright_blue"));
+        QCOMPARE(Theme(dir.path()).mode(), "light");
+        QVERIFY(write(path, "mode=light\nbackground=#fefefe\naccent=#127644\n"));
+        QTRY_COMPARE(theme.accent(), QColor("#127644"));
+        theme.setMode("dark");
+        QVERIFY(!theme.light());
+        QCOMPARE(theme.background(), QColor("#0e0e10"));
+        theme.setMode("system");
+        QCOMPARE(theme.background(), QColor("#fefefe"));
+        QCOMPARE(Theme(dir.path()).mode(), "system");
+    }
+
     void themeAsksHyprlandAgainOnlyWhenItReloads() {
         // The fake Hyprland lives outside the theme directory, whose changes
         // the Theme also follows.
@@ -888,46 +923,21 @@ private slots:
 
     void translatorFollowsTheLanguageFile() {
         QTemporaryDir dir;
-        QVERIFY(write(dir.path() + "/language", "pt-BR\n"));
-        QVERIFY(write(dir.path() + "/pt.json", R"({"Save": "Guardar", "Open": "Abrir"})"));
-        QVERIFY(write(dir.path() + "/pt-BR.json", R"({"Save": "Salvar"})"));
-
-        Translator translator(dir.path() + "/language", dir.path());
-        QCOMPARE(translator.language(), QString("pt-BR"));
-        QCOMPARE(translator.translate("Main", "Save"), QString("Salvar"));
-        QCOMPARE(translator.translate("Main", "Open"), QString("Abrir"));
-        QVERIFY(translator.translate("Main", "Quit").isNull());
-    }
-
-    void translatorSeesAFirstPick() {
-        // Before the first pick there is no ~/.config/omarchy to watch.
-        QTemporaryDir dir;
-        QVERIFY(write(dir.path() + "/da.json", R"({"Save": "Gem"})"));
-        Translator translator(dir.path() + "/omarchy/language", dir.path());
-        QVERIFY(QDir(dir.path()).mkpath("omarchy"));
-        QVERIFY(write(dir.path() + "/omarchy/language", "da\n"));
-        QTRY_COMPARE(translator.translate("Main", "Save"), QString("Gem"));
-    }
-
-    void translatorPicksPluralForms() {
-        QTemporaryDir dir;
-        QVERIFY(write(dir.path() + "/language", "ru\n"));
-        QVERIFY(write(dir.path() + "/en.json", R"({"%n clips": {"one": "%n clip", "other": "%n clips"},
-                                                   "%n files": {"one": "%n file", "other": "%n files"}})"));
-        QVERIFY(write(dir.path() + "/ru.json", R"({"%n clips": {"one": "%n клип", "few": "%n клипа", "many": "%n клипов", "other": "%n клипа"}})"));
-
-        Translator translator(dir.path() + "/language", dir.path());
-        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 21), QString("%n клип"));
-        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 22), QString("%n клипа"));
-        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 25), QString("%n клипов"));
-        // An untranslated counted string falls back to English, with English rules.
-        QCOMPARE(translator.translate("Main", "%n files", nullptr, 21), QString("%n files"));
+        const auto path = dir.filePath("omarchy/language");
+        Translator translator(path);
+        QCOMPARE(translator.language(), QString("en"));
+        QVERIFY(QDir(dir.path()).mkdir("omarchy"));
+        QVERIFY(write(path, "zh-CN\n"));
+        QTRY_COMPARE(translator.translate("Main", "Save"), QString("保存"));
+        QCOMPARE(translator.language(), QString("zh"));
+        QVERIFY(write(path, "ar\n"));
+        QTRY_COMPARE(translator.language(), QString("en"));
+        QCOMPARE(translator.translate("Main", "Save"), QString("Save"));
+        QCOMPARE(QGuiApplication::layoutDirection(), Qt::LeftToRight);
     }
 
     void englishCatalogListsEveryString() {
-        // en.json is what translators work from: every text the sources
-        // translate is in it, as itself or, when counted, as its English
-        // plural forms, and nothing else is.
+        // en.json must contain exactly the source strings.
         const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
         QStringList problems;
         const QMap<QString, bool> used = translatables(sources, &problems);
@@ -936,10 +946,9 @@ private slots:
             const QJsonValue value = english.value(it.key());
             if (value.isUndefined())
                 problems << "missing from en.json: " + it.key();
-            else if (it.value() && (value.toObject().keys() != QStringList{"one", "other"}
-                                    || value.toObject().value("other").toString() != it.key()))
-                problems << "counted, so needs its one and other forms: " + it.key();
-            else if (!it.value() && value.toString() != it.key())
+            else if (it.value())
+                problems << "counted strings require plural support: " + it.key();
+            else if (value.toString() != it.key())
                 problems << "should be itself: " + it.key();
         }
         for (const QString &key : english.keys())
@@ -948,51 +957,16 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
-    void catalogsMatchTheEnglishOne() {
-        // A catalog may lack a string (it shows in English meanwhile), but what
-        // it has translates something in en.json, with the same placeholders,
-        // and a counted string has every form its language uses.
+    void chineseCatalogMatchesEnglish() {
         const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
-        const QJsonObject english = readCatalog(folder + "/en.json");
-        QStringList problems;
-        for (const QFileInfo &file : QDir(folder).entryInfoList({"*.json"}, QDir::Files)) {
-            const QString code = file.completeBaseName();
-            const QJsonObject catalog = readCatalog(file.filePath());
-            if (catalog.isEmpty())
-                problems << code + ": not a JSON object, or empty";
-            // Some languages reach a form only at a million ("many" in French).
-            QSet<QString> categories{"other", Translator::pluralCategory(code, 1000000)};
-            for (long long n = 0; n <= 1000; ++n)
-                categories << Translator::pluralCategory(code, n);
-            for (auto it = catalog.begin(); it != catalog.end(); ++it) {
-                const QString where = code + ": " + it.key() + ": ";
-                const QJsonValue source = english.value(it.key());
-                if (source.isUndefined()) {
-                    problems << where + "not in en.json";
-                } else if (source.isString()) {
-                    if (!it.value().isString() || it.value().toString().isEmpty())
-                        problems << where + "needs a translation";
-                    else if (placeholders(it.value().toString()) != placeholders(it.key()))
-                        problems << where + "has other placeholders than the English";
-                } else {
-                    const QJsonObject forms = it.value().toObject();
-                    const QStringList wanted = placeholders(source.toObject().value("other").toString());
-                    for (const QString &category : categories)
-                        if (forms.value(category).toString().isEmpty())
-                            problems << where + "needs its " + category + " form";
-                    // A form other than "other" may say its number in words.
-                    for (auto form = forms.begin(); form != forms.end(); ++form) {
-                        const QStringList has = placeholders(form.value().toString());
-                        QStringList needed = wanted;
-                        if (form.key() != "other")
-                            needed.removeIf([&](const QString &p) { return p.endsWith('n') && !has.contains(p); });
-                        if (has != needed)
-                            problems << where + form.key() + " has other placeholders than the English";
-                    }
-                }
-            }
+        QCOMPARE(QDir(folder).entryList({"*.json"}, QDir::Files, QDir::Name), QStringList({"en.json", "zh.json"}));
+        const auto english = readCatalog(folder + "/en.json");
+        const auto chinese = readCatalog(folder + "/zh.json");
+        QCOMPARE(chinese.keys(), english.keys());
+        for (auto it = chinese.begin(); it != chinese.end(); ++it) {
+            QVERIFY2(!it.value().toString().isEmpty(), qPrintable(it.key()));
+            QCOMPARE(placeholders(it.value().toString()), placeholders(it.key()));
         }
-        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
     void readingPositionsMatchRawText() {
@@ -1220,6 +1194,187 @@ private slots:
 
         checkReadingTools(window, backend, s.dir);
         checkEditor(window, s.picker, s.dir, path);
+        QVERIFY2(s.warnings.isEmpty(), qPrintable(s.warnings.join('\n')));
+    }
+
+    void themeKeepsCurrentMatch() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        const auto path = s.dir.filePath("search.md");
+        QVERIFY(write(path, (QByteArray("a hit\n\n") + QByteArray("foo\n\n").repeated(35)).repeated(5)));
+        backendOf(window)->openPath(path);
+        QTRY_COMPARE(backendOf(window)->path(), path);
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_A);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTest::keyClick(window, Qt::Key_Return);
+        auto *body = find(window, "body");
+        const auto selected = [&] { return body->property("selectionStart").toInt(); };
+        const int third = selected();
+        QVERIFY(third > 0);
+        QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(s.theme.light());
+        QCoreApplication::processEvents();
+        QCOMPARE(selected(), third);
+        QTest::keyClick(window, Qt::Key_Return);
+        QVERIFY(selected() > third);
+        QTest::keyClick(window, Qt::Key_Space);
+        QCOMPARE(selected(), 0);
+    }
+
+    void hiddenRecentActionsDontInterceptClicks() {
+        Session s;
+        const auto first = s.dir.filePath("first.md"), second = s.dir.filePath("second.md");
+        QVERIFY(write(first, "first"));
+        QVERIFY(write(second, "second"));
+        s.library.visit(first);
+        s.library.visit(second);
+        QVERIFY(s.show());
+        auto *window = s.window;
+        auto *remove = find(window, "removeRecent1");
+        QVERIFY(remove);
+        QTRY_COMPARE(remove->opacity(), 0.0);
+        QVERIFY(!remove->isEnabled());
+        clickItem(window, remove);
+        QCOMPARE(s.library.entries().size(), 2);
+        QTRY_COMPARE(backendOf(window)->path(), first);
+    }
+
+    void unsavedFitsLargeText() {
+        Session s;
+        QVERIFY(write(s.dir.filePath("shell.toml"), "[font]\nbase-size = 32\n"));
+        QTRY_COMPARE(s.theme.textSize(), 32);
+        QVERIFY(s.show());
+        auto *window = s.window;
+        window->resize(340, 320);
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_A);
+        QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
+        auto *dialog = popup(window, "unsaved");
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        auto *content = dialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(content);
+        for (const auto name : {"confirmSave", "discard", "cancel"}) {
+            auto *button = item(content, name);
+            QVERIFY(button);
+            QVERIFY2(content->boundingRect().contains(button->mapRectToItem(content, button->boundingRect())), name);
+        }
+        QCOMPARE(window->activeFocusItem()->objectName(), "confirmSave");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(backendOf(window)->editorText(), "a");
+        QVERIFY2(s.warnings.isEmpty(), qPrintable(s.warnings.join('\n')));
+    }
+
+    void appearanceControlsPreserveDraft() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_A);
+        auto *editor = find(window, "editor");
+        QVERIFY(editor);
+        auto *appearance = popup(window, "appearanceMenu");
+        QVERIFY(appearance);
+        clickItem(window, find(window, "appearance"));
+        QTRY_VERIFY(appearance->property("opened").toBool());
+        QCOMPARE(appearance->property("count").toInt(), 3);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(s.theme.mode(), "light");
+        QTRY_VERIFY(!appearance->property("visible").toBool());
+        const auto cycle = [window] { QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier | Qt::ShiftModifier); };
+        cycle();
+        QCOMPARE(s.theme.mode(), "dark");
+        cycle();
+        QCOMPARE(s.theme.mode(), "system");
+        QVERIFY(backendOf(window)->modified());
+        QCOMPARE(backendOf(window)->editorText(), "a");
+        QCOMPARE(editor->property("cursorPosition").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(backendOf(window)->editorText(), "");
+
+        window->resize(340, 320);
+        auto *more = find(window, "more");
+        QVERIFY(more);
+        QTRY_VERIFY(more->mapToScene(more->boundingRect().center()).x() < window->width());
+        clickItem(window, more);
+        auto *menu = more->property("menu").value<QObject *>();
+        QVERIFY(menu);
+        QTRY_VERIFY(menu->property("opened").toBool());
+        auto *wrap = menu->findChild<QObject *>("moreWrap");
+        QVERIFY(wrap && wrap->property("checked").toBool());
+        QVERIFY(QMetaObject::invokeMethod(wrap, "click"));
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QVERIFY(!current(window)->property("wordWrap").toBool());
+        QVERIFY(!find(window, "wordWrap")->property("checked").toBool());
+        QTest::keyClick(window, Qt::Key_Z, Qt::AltModifier);
+        QVERIFY(current(window)->property("wordWrap").toBool());
+        clickItem(window, more);
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QVERIFY(wrap->property("checked").toBool());
+        auto *option = menu->findChild<QObject *>("moreAppearance");
+        QVERIFY(option);
+        QVERIFY(QMetaObject::invokeMethod(option, "click"));
+        QTRY_VERIFY(appearance->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!appearance->property("visible").toBool());
+        QVERIFY2(s.warnings.isEmpty(), qPrintable(s.warnings.join('\n')));
+    }
+
+    void compactWindow() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        window->resize(340, 320);
+        QVERIFY(!find(window, "fileFilter")->isVisible());
+        const auto path = s.dir.filePath("a very long document name.md");
+        QVERIFY(write(path, "# Title\n"));
+        s.picker.url = QUrl::fromLocalFile(path);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(backendOf(window)->path(), path);
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QCOMPARE(tabCount(window), 2);
+        const auto tabVisible = [&](const QString &name) {
+            auto *tab = find(window, name);
+            auto *host = current(window)->property("tabHost").value<QQuickItem *>();
+            if (!tab || !host) return false;
+            const auto x = tab->mapToItem(host, QPointF()).x();
+            return tab->width() >= 108 && x >= -1 && x + tab->width() <= host->width() + 1;
+        };
+        QTRY_VERIFY(tabVisible("tab1"));
+        auto *more = find(window, "more");
+        QVERIFY(more && more->isVisible());
+        clickItem(window, more);
+        auto *menu = more->property("menu").value<QObject *>();
+        QVERIFY(menu);
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QVERIFY(menu->property("height").toReal() <= window->height());
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QTRY_COMPARE(backendOf(window)->path(), path);
+        QTest::keyClick(window, Qt::Key_F1);
+        auto *help = popup(window, "help");
+        QTRY_VERIFY(help->property("opened").toBool());
+        QVERIFY(help->property("width").toReal() <= window->width() - 24);
+        QVERIFY(help->property("height").toReal() <= window->height() - 24);
+        auto *scroll = help->property("contentItem").value<QQuickItem *>();
+        QVERIFY(scroll && scroll->property("contentHeight").toReal() > scroll->height());
+        QTest::keyClick(window, Qt::Key_F1);
+        QTRY_VERIFY(!help->property("visible").toBool());
+        window->resize(640, 480);
+        QTRY_VERIFY(find(window, "appearance")->isVisible());
+        QVERIFY(find(window, "more")->isVisible());
+        QTRY_VERIFY(tabVisible("tab0") && tabVisible("tab1"));
+        QTest::keyClick(window, Qt::Key_P, Qt::ControlModifier);
+        QTRY_VERIFY(popup(window, "quickOpen")->property("opened").toBool());
+        s.picker.folder = s.dir.path();
+        QTest::keyClick(window, Qt::Key_D, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(!popup(window, "quickOpen")->property("visible").toBool());
+        QCOMPARE(s.library.entries().first().toMap()["path"].toString(), s.dir.path());
         QVERIFY2(s.warnings.isEmpty(), qPrintable(s.warnings.join('\n')));
     }
 

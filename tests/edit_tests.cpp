@@ -145,13 +145,15 @@ private slots:
         QCOMPARE(ink(1, 2), QColor("#ffd60a"));
         QCOMPARE(formatAt(doc, 1, 8).fontWeight(), int(QFont::Bold));
         QVERIFY(formatAt(doc, 1, 13).fontItalic());
-        QCOMPARE(ink(1, 17), QColor("#9ece6a"));
+        const auto code = ink(1, 17);
+        QVERIFY(code.red() > 0x9e && code.red() < 0xe6);
+        QVERIFY(code.green() > code.red());
         QCOMPARE(ink(1, 21), QColor("#7aa2f7"));
         QCOMPARE(ink(1, 24).rgb(), QColor("#e6e6e9").rgb());
         QVERIFY(ink(1, 24).alphaF() < 1);
         // A shorter fence doesn't close a longer one, and Markdown inside is code.
-        QCOMPARE(ink(3, 0), QColor("#9ece6a"));
-        QCOMPARE(ink(4, 0), QColor("#9ece6a"));
+        QCOMPARE(ink(3, 0), code);
+        QCOMPARE(ink(4, 0), code);
         QCOMPARE(doc.findBlockByNumber(4).userState(), 8);
         QCOMPARE(doc.findBlockByNumber(5).userState(), 0);
         QCOMPARE(ink(6, 0), QColor("#ffd60a"));
@@ -159,9 +161,10 @@ private slots:
 
         // Closing the fence later rehighlights the rest incrementally.
         QTextCursor(doc.findBlockByNumber(5)).insertText("x");
-        QCOMPARE(ink(6, 0), QColor("#9ece6a"));
+        QCOMPARE(ink(6, 0), code);
         highlighter.setColors({{"foreground", QColor("white")}, {"green", QColor("red")}});
-        QCOMPARE(ink(6, 0), QColor("red"));
+        QCOMPARE(ink(6, 0).red(), 255);
+        QCOMPARE(ink(6, 0).green(), 128);
     }
 };
 

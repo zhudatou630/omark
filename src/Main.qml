@@ -89,6 +89,33 @@ ApplicationWindow {
         event.accepted = true
     }
 
+    readonly property var appearances: ({system: qsTr("Follow system"), light: qsTr("Light"), dark: qsTr("Dark")})
+    readonly property var modes: Object.keys(appearances)
+    function showAppearance(button) {
+        appearance.popup(button, button.width - appearance.width, button.height)
+    }
+    Menu {
+        id: appearance
+        objectName: "appearanceMenu"
+        width: Math.min(tabs.width - 20, Math.max(188, implicitWidth))
+        background: Rectangle { color: theme.background; border.color: theme.colors.selection; radius: theme.radius }
+        Repeater {
+            model: tabs.modes
+            delegate: MenuItem {
+                required property string modelData
+                text: tabs.appearances[modelData]
+                checkable: true
+                autoExclusive: true
+                checked: theme.mode === modelData
+                onTriggered: theme.mode = modelData
+            }
+        }
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+L"
+        enabled: tabs.available
+        onActivated: theme.mode = tabs.modes[(tabs.modes.indexOf(theme.mode) + 1) % tabs.modes.length]
+    }
     Shortcut { sequence: "Ctrl+T"; enabled: tabs.available; onActivated: tabs.addPage() }
     Shortcut { sequence: "Ctrl+N"; enabled: tabs.available; onActivated: tabs.newFile() }
     Shortcut { sequence: "Ctrl+W"; enabled: tabs.available; onActivated: tabs.closePage(tabs.current) }

@@ -8,20 +8,25 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QStandardPaths>
-#include <QSettings>
 #include <cmath>
 
 namespace {
 
-// Without Omarchy: a dark surface and Omarchy's fallback yellow.
-const QHash<QString, QColor> &fallbackColors() {
-    static const QHash<QString, QColor> colors{
+// The light palette follows Latte; dark uses Omarchy's fallback yellow.
+const QHash<QString, QColor> &fallbackColors(bool light) {
+    static const QHash<QString, QColor> latte{
+        {"accent", QColor("#1e66f5")}, {"background", QColor("#eff1f5")}, {"foreground", QColor("#4c4f69")},
+        {"selection", QColor("#ccd0da")}, {"muted", QColor("#6c6f85")}, {"red", QColor("#d20f39")},
+        {"green", QColor("#297522")}, {"yellow", QColor("#895b08")}, {"orange", QColor("#af401e")},
+        {"blue", QColor("#1e60d8")}, {"magenta", QColor("#8839ef")}, {"cyan", QColor("#087481")},
+    };
+    static const QHash<QString, QColor> dark{
         {"accent", QColor("#FFD60A")},  {"background", QColor("#0e0e10")}, {"foreground", QColor("#e6e6e9")},
         {"selection", QColor("#3a3a40")}, {"muted", QColor("#5c5c66")},    {"red", QColor("#f7768e")},
         {"green", QColor("#9ece6a")},   {"yellow", QColor("#e0af68")},     {"orange", QColor("#ff9e64")},
         {"blue", QColor("#7aa2f7")},    {"magenta", QColor("#bb9af7")},    {"cyan", QColor("#7dcfff")},
     };
-    return colors;
+    return light ? latte : dark;
 }
 
 // Older and hand-made themes name some colors differently. Each key takes the
@@ -47,7 +52,11 @@ double luminance(const QColor &c) {
 Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, const QString &hyprlandEvents)
     : QObject(parent),
       m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory),
-      m_shell((directory.isEmpty() ? QDir::homePath() + "/.config/omarchy" : directory) + "/shell.toml") {
+      m_shell((directory.isEmpty() ? QDir::homePath() + "/.config/omarchy" : directory) + "/shell.toml"),
+      m_settings((directory.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) : directory)
+                     + "/appearance.ini", QSettings::IniFormat) {
+    const auto saved = m_settings.value("mode").toString();
+    if (saved == "light" || saved == "dark") m_mode = saved;
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
@@ -120,6 +129,17 @@ Theme::~Theme() {
     }
 }
 
+void Theme::setMode(const QString &mode) {
+    if (mode == m_mode || (mode != "system" && mode != "light" && mode != "dark")) return;
+    m_mode = mode;
+    reload();
+    emit modeChanged();
+    m_settings.setValue("mode", mode);
+    m_settings.sync();
+    if (m_settings.status() != QSettings::NoError)
+        emit saveFailed(tr("Could not save appearance preference"));
+}
+
 void Theme::refreshRounding() {
     if (m_hyprctl.isEmpty())
         return;
@@ -168,16 +188,8 @@ Theme::Palette Theme::readThemeColors(const QString &path) {
     return palette;
 }
 
-QColor Theme::color(const QString &key) const {
-    if (const auto it = m_colors.constFind(key); it != m_colors.constEnd())
-        return *it;
-    return fallbackColors().value(key, fallbackColors().value("foreground"));
-}
-
 QVariantMap Theme::colors() const {
     QVariantMap colors;
-    for (auto it = fallbackColors().begin(); it != fallbackColors().end(); ++it)
-        colors.insert(it.key(), it.value());
     for (auto it = m_colors.begin(); it != m_colors.end(); ++it)
         colors.insert(it.key(), it.value());
     return colors;
@@ -207,14 +219,18 @@ void Theme::reload() {
         if (QFileInfo::exists(path))
             m_watcher.addPath(path);
 
-    const Palette palette = readThemeColors(m_directory + "/theme/colors.toml");
-    const bool light = palette.colors.isEmpty() ? false : palette.light;
+    const Palette system = readThemeColors(m_directory + "/theme/colors.toml");
+    const bool light = m_mode == "system" ? system.light : m_mode == "light";
+    auto colors = fallbackColors(light);
+    // Never mix a light desktop's syntax or selection colors into a dark document, or vice versa.
+    if (light == system.light) colors.insert(system.colors);
+
     const auto base = QSettings(m_directory + "/theme/shell.toml", QSettings::IniFormat).value("font/base-size", 12);
     const int size = QSettings(m_shell, QSettings::IniFormat).value("font/base-size", base).toInt();
     const int textSize = size >= 8 && size <= 48 ? size : 12;
-    if (palette.colors != m_colors || light != m_light || textSize != m_textSize) {
+    if (colors != m_colors || light != m_light || textSize != m_textSize) {
         m_textSize = textSize;
-        m_colors = palette.colors;
+        m_colors = colors;
         m_light = light;
         emit changed();
     }

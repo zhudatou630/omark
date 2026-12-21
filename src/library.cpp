@@ -1,4 +1,5 @@
 #include "library.h"
+#include "sourcefile.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -49,7 +50,10 @@ void prunePositions(QJsonObject &state) {
 }
 
 QVariantMap entry(const QString &path, bool folder, bool favorite, bool recent) {
-    return {{"path", path}, {"name", QFileInfo(path).fileName()}, {"display", shortened(path)},
+    const QFileInfo info(path);
+    return {{"path", path}, {"name", info.fileName()}, {"display", shortened(path)},
+            {"parentPath", path == "/" ? QString() : shortened(info.path())},
+            {"markdown", !folder && SourceFile::isMarkdown(path)},
             {"folder", folder}, {"favorite", favorite}, {"recent", recent}};
 }
 } // namespace

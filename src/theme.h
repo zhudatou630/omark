@@ -6,6 +6,7 @@
 #include <QLocalSocket>
 #include <QObject>
 #include <QProcess>
+#include <QSettings>
 #include <QTimer>
 #include <QVariantMap>
 
@@ -19,6 +20,7 @@ class Theme : public QObject {
     Q_PROPERTY(QColor foreground READ foreground NOTIFY changed)
     Q_PROPERTY(QVariantMap colors READ colors NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
+    Q_PROPERTY(QString mode READ mode WRITE setMode NOTIFY modeChanged)
     Q_PROPERTY(int textSize READ textSize NOTIFY changed)
     Q_PROPERTY(int radius READ radius NOTIFY changed)
 
@@ -28,12 +30,14 @@ public:
                    const QString &hyprlandEvents = {});
     ~Theme() override;
 
-    QColor accent() const { return color("accent"); }
+    QColor accent() const { return m_colors.value("accent"); }
     QColor accentForeground() const;
-    QColor background() const { return color("background"); }
-    QColor foreground() const { return color("foreground"); }
+    QColor background() const { return m_colors.value("background"); }
+    QColor foreground() const { return m_colors.value("foreground"); }
     QVariantMap colors() const;
     bool light() const { return m_light; }
+    QString mode() const { return m_mode; }
+    void setMode(const QString &mode);
     int textSize() const { return m_textSize; }
     int radius() const { return m_radius; }
 
@@ -45,14 +49,17 @@ public:
 
 signals:
     void changed();
+    void modeChanged();
+    void saveFailed(const QString &reason);
 
 private:
-    QColor color(const QString &key) const;
     void reload();
     void refreshRounding();
 
     QString m_directory;
     QString m_shell;
+    QSettings m_settings;
+    QString m_mode = "system";
     int m_textSize = 12;
     QHash<QString, QColor> m_colors;
     bool m_light = false;

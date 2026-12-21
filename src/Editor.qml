@@ -8,6 +8,7 @@ SmoothPage {
     property alias field: source
     property int zoom
     required property int sourceWrap
+    required property real columnWidth
     ScrollBar.horizontal: ScrollBar {}
     property bool searching
 
@@ -32,7 +33,7 @@ SmoothPage {
         color: theme.foreground
         selectionColor: theme.colors.selection
         selectedTextColor: theme.foreground
-        leftPadding: wrapMode === TextEdit.NoWrap ? 18 : Math.max(18, (view.width - font.pixelSize * 56) / 2)
+        leftPadding: wrapMode === TextEdit.NoWrap ? 16 : Math.max(16, (view.width - view.columnWidth) / 2)
         rightPadding: leftPadding
         topPadding: 24
         bottomPadding: 48

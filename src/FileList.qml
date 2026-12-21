@@ -35,7 +35,7 @@ ColumnLayout {
             Layout.minimumWidth: 80
             placeholderText: qsTr("Search files and folders")
             Accessible.name: placeholderText
-            Layout.preferredHeight: 44
+            Layout.preferredHeight: Math.max(44, theme.textSize + 24)
             Material.containerStyle: Material.Filled
             Material.roundedScale: theme.radius
             Keys.onDownPressed: files.move(1)
@@ -46,12 +46,9 @@ ColumnLayout {
                 else clear()
             }
         }
-        ToolButton {
-            text: "\uf07b +"
-            font.family: "JetBrainsMono Nerd Font"
-            Accessible.name: qsTr("Favorite folder")
-            ToolTip.visible: hovered
-            ToolTip.text: Accessible.name + "  Ctrl+Shift+D"
+        IconButton {
+            glyph: "\u{f0257}"
+            text: qsTr("Favorite folder") + "  Ctrl+Shift+D"
             onClicked: files.addFolder()
         }
     }
@@ -75,17 +72,19 @@ ColumnLayout {
             RowLayout {
                 visible: !row.index || row.modelData.favorite !== files.entries[row.index - 1]?.favorite
                 width: parent.width
-                height: 38
+                height: Math.max(38, theme.textSize + 18)
                 Label {
                     Layout.fillWidth: true
                     leftPadding: 8
                     text: row.modelData.favorite ? qsTr("Favorites") : qsTr("Recently opened")
+                    elide: Text.ElideRight
                     font.bold: true
                     color: theme.accent
                 }
                 ToolButton {
                     visible: !filter.text && (!row.modelData.favorite || files.onlyFavorites)
                     text: qsTr("Clear recent")
+                    Material.roundedScale: theme.radius
                     font.pixelSize: theme.textSize
                     onClicked: library.clearRecent()
                 }
@@ -93,50 +92,76 @@ ColumnLayout {
             ItemDelegate {
                 id: entry
                 width: parent.width
-                height: Math.max(44, 2 * theme.textSize + 16)
-                highlighted: list.currentIndex === row.index && (files.quick || filter.activeFocus || list.activeFocus)
-                Accessible.name: row.modelData.display
+                height: Math.max(44, implicitHeight)
+                topPadding: 4
+                bottomPadding: 4
+                readonly property bool wide: width >= 440
+                readonly property bool current: list.currentIndex === row.index && (files.quick || filter.activeFocus || list.activeFocus)
+                // Row actions stay out of the way until the row is hovered or selected by keyboard.
+                readonly property bool actions: hovered || current || activeFocus || starButton.activeFocus || removeButton.activeFocus
+                highlighted: current
+                Accessible.name: row.modelData.name || "/"
+                Accessible.description: row.modelData.path
+                ToolTip.visible: hovered && !starButton.hovered && !removeButton.hovered
+                ToolTip.delay: 700
+                ToolTip.text: row.modelData.path
                 onClicked: files.chosen(row.modelData)
                 contentItem: RowLayout {
                     spacing: 10
                     Label {
+                        Layout.preferredWidth: theme.textSize * 1.6
+                        horizontalAlignment: Text.AlignHCenter
                         font.family: "JetBrainsMono Nerd Font"
-                        text: row.modelData.folder ? "\uf07b" : "\uf48a"
-                        color: row.modelData.folder ? theme.accent : theme.foreground
+                        text: row.modelData.folder ? "\uf07b" : row.modelData.markdown ? "\uf48a" : "\uf0f6"
+                        color: row.modelData.folder ? theme.accent : Qt.alpha(theme.foreground, row.modelData.markdown ? 1 : 0.65)
+                        Accessible.ignored: true
                     }
-                    Label {
-                        text: row.modelData.name || "/"
-                        textFormat: Text.PlainText
-                        Layout.maximumWidth: entry.width * 0.39
-                        elide: Text.ElideMiddle
-                    }
-                    Label {
+                    // Wide rows keep one line for density; narrow rows put the parent folder below the name.
+                    GridLayout {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
-                        textFormat: Text.PlainText
-                        text: row.modelData.display
-                        horizontalAlignment: Text.AlignRight
-                        elide: Text.ElideMiddle
-                        font.pixelSize: theme.textSize
-                        color: Qt.alpha(theme.foreground, 0.65)
+                        columns: entry.wide ? 2 : 1
+                        columnSpacing: 10
+                        rowSpacing: 0
+                        Label {
+                            Layout.fillWidth: !entry.wide
+                            Layout.maximumWidth: entry.wide ? entry.width * 0.39 : Number.POSITIVE_INFINITY
+                            font.pixelSize: theme.textSize + 2
+                            text: row.modelData.name || "/"
+                            textFormat: Text.PlainText
+                            elide: Text.ElideMiddle
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            visible: text !== ""
+                            text: row.modelData.parentPath
+                            textFormat: Text.PlainText
+                            horizontalAlignment: entry.wide ? Text.AlignRight : Text.AlignLeft
+                            elide: Text.ElideMiddle
+                            font.pixelSize: theme.textSize
+                            color: Qt.alpha(theme.foreground, 0.65)
+                        }
                     }
-                    ToolButton {
+                    IconButton {
+                        id: starButton
                         implicitWidth: 32
-                        font.family: "JetBrainsMono Nerd Font"
-                        text: row.modelData.favorite ? "\uf005" : "\uf006"
-                        Material.foreground: row.modelData.favorite ? theme.accent : theme.foreground
-                        Accessible.name: row.modelData.favorite ? qsTr("Remove favorite") : qsTr("Add favorite")
-                        ToolTip.visible: hovered
-                        ToolTip.text: Accessible.name
+                        enabled: row.modelData.favorite || entry.actions
+                        opacity: enabled ? 1 : 0
+                        glyph: row.modelData.favorite ? "\uf005" : "\uf006"
+                        checked: row.modelData.favorite
+                        text: row.modelData.favorite ? qsTr("Remove favorite") : qsTr("Add favorite")
                         onClicked: library.toggle(row.modelData.path, row.modelData.folder)
                     }
-                    ToolButton {
+                    IconButton {
+                        id: removeButton
+                        objectName: "removeRecent" + row.index
+                        implicitWidth: 32
                         visible: !row.modelData.favorite
-                        implicitWidth: 30
-                        text: "×"
-                        Accessible.name: qsTr("Remove from recent")
-                        ToolTip.visible: hovered
-                        ToolTip.text: Accessible.name
+                        enabled: entry.actions
+                        opacity: enabled ? 1 : 0
+                        glyph: "\uf00d"
+                        text: qsTr("Remove from recent")
                         onClicked: library.forget(row.modelData.path)
                     }
                 }
@@ -145,7 +170,7 @@ ColumnLayout {
         Label {
             anchors.centerIn: parent
             visible: !list.count
-            text: filter.text ? qsTr("No matches") : qsTr("Drop a text file here")
+            text: filter.text ? qsTr("No matches") : qsTr("No recent files")
             color: Qt.alpha(theme.foreground, 0.7)
         }
     }

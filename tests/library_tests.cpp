@@ -60,6 +60,8 @@ private slots:
         const QVariantMap fav = library.entries()[1].toMap();
         QVERIFY(fav["favorite"].toBool() && fav["recent"].toBool() && !fav["folder"].toBool());
         QCOMPARE(fav["name"].toString(), "a.md");
+        QCOMPARE(fav["parentPath"].toString(), dir.path());
+        QVERIFY(fav["markdown"].toBool());
         QVERIFY(library.entries()[0].toMap()["folder"].toBool());
 
         library.clearRecent();
