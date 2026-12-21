@@ -4,6 +4,7 @@ import QtQuick.Controls
 SmoothPage {
     id: view
     objectName: "editPage"
+    required property var backend
     property alias field: source
     property int zoom
     required property int sourceWrap
@@ -12,7 +13,7 @@ SmoothPage {
 
     function place(pos: int, offset: real) {
         source.cursorPosition = Math.max(0, Math.min(pos, source.length))
-        source.forceActiveFocus()
+        if (visible) source.forceActiveFocus()
         scrollTo(source.cursorRectangle.y - offset)
     }
 

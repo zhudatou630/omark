@@ -18,7 +18,7 @@
 #include <QTextTable>
 #include <QtTest>
 
-#include "backend.h"
+#include "documents.h"
 #include "library.h"
 #include "theme.h"
 #include "translator.h"
@@ -56,6 +56,59 @@ QQuickItem *item(QQuickItem *from, const QString &name) {
     }
     return nullptr;
 }
+
+// The window shows one DocumentPage at a time; each has its own backend and items.
+QQuickItem *current(QQuickWindow *window) { return window->property("current").value<QQuickItem *>(); }
+Backend *backendOf(QQuickWindow *window) { return current(window)->property("backend").value<Backend *>(); }
+int tabCount(QQuickWindow *window) { return window->property("count").toInt(); }
+QQuickItem *find(QQuickWindow *window, const QString &name) { return item(current(window), name); }
+// Every page is a child of the window, so look in the current one first.
+QObject *popup(QQuickWindow *window, const QString &name) {
+    auto *found = current(window)->findChild<QObject *>(name);
+    return found ? found : window->findChild<QObject *>(name);
+}
+
+void clickItem(QQuickWindow *window, QQuickItem *target, Qt::MouseButton button = Qt::LeftButton) {
+    QVERIFY(target);
+    QTest::mouseClick(window, button, Qt::NoModifier, target->mapToScene(target->boundingRect().center()).toPoint());
+}
+
+// The main window over a temp language, theme and library, so a test never
+// depends on the desktop's.
+struct Session {
+    QTemporaryDir dir;
+    Translator translator{dir.path() + "/language"};
+    Theme theme{dir.path()};
+    TestPicker picker;
+    Library library{dir.filePath("library.json")};
+    QStringList warnings;
+    QQmlApplicationEngine engine;
+    Documents documents{engine, [this] { return &picker; }};
+    QQuickWindow *window = nullptr;
+
+    Session() {
+        QCoreApplication::installTranslator(&translator);
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("documents", &documents);
+        engine.rootContext()->setContextProperty("library", &library);
+        engine.load(QUrl("qrc:/Main.qml"));
+    }
+    ~Session() { QCoreApplication::removeTranslator(&translator); }
+    bool show() {
+        if (engine.rootObjects().isEmpty())
+            return false;
+        window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        if (!window || !QTest::qWaitForWindowExposed(window))
+            return false;
+        window->requestActivate();
+        return QTest::qWaitForWindowActive(window);
+    }
+};
 
 // A hyprctl that answers with response.json beside it and counts its calls.
 QString fakeHyprctl(const QString &directory) {
@@ -266,8 +319,8 @@ class OmarkTests : public QObject {
     }
 
     static void checkReadingTools(QQuickWindow *window, Backend &backend, const QTemporaryDir &dir) {
-        auto *body = item(window->contentItem(), "body");
-        auto *page = item(window->contentItem(), "page");
+        auto *body = find(window, "body");
+        auto *page = find(window, "page");
         auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
         QImage photo(640, 180, QImage::Format_RGB32);
         photo.fill(Qt::cyan);
@@ -279,8 +332,8 @@ class OmarkTests : public QObject {
         backend.open(QUrl::fromLocalFile(path));
         QTRY_COMPARE(backend.name(), "tools.md");
         QTRY_COMPARE(backend.outline().size(), 2);
-        auto *toggle = item(window->contentItem(), "frontmatter");
-        auto *metadata = item(window->contentItem(), "metadataText");
+        auto *toggle = find(window, "frontmatter");
+        auto *metadata = find(window, "metadataText");
         QVERIFY(toggle && metadata && !metadata->isVisible());
         const auto infoPoint = toggle->mapToScene(toggle->boundingRect().center()).toPoint();
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, infoPoint);
@@ -302,13 +355,13 @@ class OmarkTests : public QObject {
         QVERIFY(QMetaObject::invokeMethod(body, "positionToRectangle", Q_RETURN_ARG(QRectF, rect), Q_ARG(int, at)));
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                           body->mapToScene(rect.topLeft() + QPointF(20, 25)).toPoint());
-        auto *lightbox = window->findChild<QObject *>("lightbox");
+        auto *lightbox = popup(window, "lightbox");
         QTRY_VERIFY(lightbox->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!lightbox->property("visible").toBool());
 
         QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
-        auto *query = item(window->contentItem(), "query");
+        auto *query = find(window, "query");
         QTRY_VERIFY(query->hasActiveFocus());
         for (auto key : {Qt::Key_J, Qt::Key_U, Qt::Key_P})
             QTest::keyClick(window, key);
@@ -321,7 +374,7 @@ class OmarkTests : public QObject {
         QTRY_VERIFY(!query->isVisible());
         QTest::keyClick(window, Qt::Key_Home);
         QTest::keyClick(window, Qt::Key_B, Qt::ControlModifier);
-        auto *outline = window->findChild<QObject *>("outline");
+        auto *outline = popup(window, "outline");
         QTRY_VERIFY(outline->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Down);
         QTest::keyClick(window, Qt::Key_Return);
@@ -329,27 +382,29 @@ class OmarkTests : public QObject {
         QVERIFY(page->property("contentY").toReal() > 0);
     }
 
-    static void checkLibrary(QQuickWindow *window, Backend &backend, Library &library,
-                             TestPicker &picker, const QTemporaryDir &dir) {
-        auto *root = window->contentItem();
-        auto *page = item(root, "page");
-        auto *body = item(root, "body");
-        auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
-        auto *toolbar = item(root, "toolbar");
-        auto *quick = window->findChild<QObject *>("quickOpen");
-        QVERIFY(quick && toolbar && item(root, "fileFilter"));
+    static void checkLibrary(QQuickWindow *window, Library &library, TestPicker &picker, const QTemporaryDir &dir) {
         const auto first = dir.filePath("a #中文.md"), second = dir.filePath("second.md");
         QByteArray content;
         for (int i = 0; i < 1000; ++i) content += "段落 " + QByteArray::number(i) + " 读到这里。\n\n";
         QVERIFY(write(first, content));
         QVERIFY(write(second, "# Second\n"));
         library.visit(first);
+        QCOMPARE(tabCount(window), 1);
         QTest::keyClick(window, Qt::Key_P, Qt::ControlModifier);
-        QTRY_VERIFY(item(root, "fileFilter")->hasActiveFocus());
+        QTRY_VERIFY(window->activeFocusItem() && window->activeFocusItem()->objectName() == "fileFilter");
         QTest::keyClick(window, Qt::Key_Return);
-        QTRY_COMPARE(backend.path(), first);
+        QTRY_COMPARE(backendOf(window)->path(), first);
+        QCOMPARE(tabCount(window), 1); // in the home page
+        auto *root = current(window);
+        Backend &backend = *backendOf(window);
+        auto *page = item(root, "page");
+        auto *body = item(root, "body");
+        auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        auto *toolbar = item(root, "toolbar");
+        auto *quick = popup(window, "quickOpen");
+        QVERIFY(quick && toolbar);
         QTest::keyClick(window, Qt::Key_D, Qt::ControlModifier);
-        QVERIFY(window->property("starred").toBool());
+        QVERIFY(root->property("starred").toBool());
         QTest::mouseMove(window, QPoint(240, 240));
         QTest::keyClick(window, Qt::Key_F11);
         QTRY_VERIFY(!toolbar->isVisible());
@@ -370,7 +425,7 @@ class OmarkTests : public QObject {
         picker.url = QUrl::fromLocalFile(second);
         auto show = [&] {
             QTest::keyClick(window, Qt::Key_P, Qt::ControlModifier);
-            QTRY_VERIFY(quick->property("opened").toBool());
+            QTRY_VERIFY(popup(window, "quickOpen")->property("opened").toBool());
             QTRY_VERIFY(window->activeFocusItem() && window->activeFocusItem()->objectName() == "fileFilter");
         };
         QVERIFY(body->flags().testFlag(QQuickItem::ItemObservesViewport));
@@ -385,18 +440,22 @@ class OmarkTests : public QObject {
         QTRY_COMPARE(visibleText(), beforeJump);
         show();
         QTest::keyClick(window, Qt::Key_Return);
-        QTRY_COMPARE(backend.path(), second);
-        QVERIFY(!body->flags().testFlag(QQuickItem::ItemObservesViewport));
+        QTRY_COMPARE(backendOf(window)->path(), second);
+        QCOMPARE(tabCount(window), 2);
+        QVERIFY(!find(window, "body")->flags().testFlag(QQuickItem::ItemObservesViewport));
         QCOMPARE(picker.folder, dir.path());
         QTRY_VERIFY(!quick->property("visible").toBool());
+        // Picking a file already open switches to its tab, where it was left.
         show();
+        auto *secondQuick = popup(window, "quickOpen");
         QInputMethodEvent query;
         query.setCommitString("#中文");
         QCoreApplication::sendEvent(window, &query);
         QCOMPARE(window->activeFocusItem()->property("text").toString(), "#中文");
         QTest::keyClick(window, Qt::Key_Return);
-        QTRY_COMPARE(backend.path(), first);
-        QTRY_VERIFY(!quick->property("visible").toBool());
+        QTRY_COMPARE(current(window), root);
+        QCOMPARE(tabCount(window), 2);
+        QTRY_VERIFY(!secondQuick->property("visible").toBool());
         QCOMPARE(page->property("contentY").toReal(), 810.0);
         const auto prefix = QByteArray("前面插入一段。\n\n").repeated(9);
         QVERIFY(write(first, prefix + content));
@@ -412,7 +471,7 @@ class OmarkTests : public QObject {
         QCOMPARE(item(root, "editor")->property("cursorPosition").toInt(), cursor - QString::fromUtf8(prefix).size());
         QVERIFY(!backend.modified());
         QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
-        QTRY_VERIFY(!window->property("editing").toBool());
+        QTRY_VERIFY(!root->property("editing").toBool());
 
         QByteArray wrapped;
         for (int i = 0; i < 250; ++i)
@@ -441,7 +500,7 @@ class OmarkTests : public QObject {
     }
 
     static void checkWrap(QQuickWindow *window, Backend &backend, const QTemporaryDir &dir) {
-        auto *root = window->contentItem();
+        auto *root = current(window);
         auto *page = item(root, "page");
         auto *button = item(root, "wordWrap");
         const auto path = dir.filePath("wrap.log");
@@ -479,12 +538,12 @@ class OmarkTests : public QObject {
         QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
         QTRY_VERIFY(page->property("contentX").toReal() > 4 * page->width());
         backend.newFile();
-        QVERIFY(window->property("wordWrap").toBool());
+        QVERIFY(root->property("wordWrap").toBool());
         QVERIFY(!button->isVisible());
     }
 
     static void checkTextFiles(QQuickWindow *window, Backend &backend, TestPicker &picker, const QTemporaryDir &dir) {
-        auto *root = window->contentItem();
+        auto *root = current(window);
         auto *page = item(root, "page");
         auto *doc = item(root, "body")->property("textDocument").value<QQuickTextDocument *>()->textDocument();
         const auto text = dir.filePath("notes.TXT"), json = dir.filePath("settings.JSON");
@@ -504,7 +563,7 @@ class OmarkTests : public QObject {
         const int cursor = input->property("cursorPosition").toInt();
         QVERIFY(cursor > 0);
         QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
-        QTRY_VERIFY(!window->property("editing").toBool());
+        QTRY_VERIFY(!root->property("editing").toBool());
         QCOMPARE(page->property("contentY").toReal(), 8100.0);
         QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
         QCOMPARE(input->property("cursorPosition").toInt(), cursor);
@@ -538,25 +597,26 @@ class OmarkTests : public QObject {
         QCOMPARE(page->property("contentY").toReal(), 8100.0);
     }
 
-    static void checkEditor(QQuickWindow *window, Backend &backend, TestPicker &picker,
-                            const QTemporaryDir &dir, const QString &path) {
-        auto *body = item(window->contentItem(), "body");
-        auto *page = item(window->contentItem(), "page");
+    static void checkEditor(QQuickWindow *window, TestPicker &picker, const QTemporaryDir &dir, const QString &path) {
+        auto *tab = current(window);
+        auto *backend = backendOf(window);
+        auto *body = item(tab, "body");
+        auto *page = item(tab, "page");
         auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
-        QVERIFY(!item(window->contentItem(), "editor"));
+        QVERIFY(!item(tab, "editor"));
         QTest::keyClick(window, Qt::Key_Home);
         const auto pos = doc->find("First").selectionStart() + 2;
         QRectF at;
         QVERIFY(QMetaObject::invokeMethod(body, "positionToRectangle", Q_RETURN_ARG(QRectF, at), Q_ARG(int, pos)));
         const auto click = body->mapToScene(at.center()).toPoint();
         QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, click);
-        QTRY_VERIFY(item(window->contentItem(), "editor"));
-        auto *input = item(window->contentItem(), "editor");
+        QTRY_VERIFY(item(tab, "editor"));
+        auto *input = item(tab, "editor");
         QTRY_VERIFY(input->hasActiveFocus());
         auto *source = input->property("textDocument").value<QQuickTextDocument *>()->textDocument();
         QCOMPARE(input->property("cursorPosition").toInt(), source->toPlainText().indexOf("# First") + 4);
-        QVERIFY(!backend.modified());
-        auto *editPage = item(window->contentItem(), "editPage");
+        QVERIFY(!backend->modified());
+        auto *editPage = item(tab, "editPage");
         QVERIFY(editPage);
         QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
         checkScrolling(window, editPage, true);
@@ -564,18 +624,18 @@ class OmarkTests : public QObject {
         QInputMethodEvent preedit("zhong", {});
         QCoreApplication::sendEvent(window, &preedit);
         QVERIFY(input->property("inputMethodComposing").toBool());
-        QVERIFY(!backend.modified());
+        QVERIFY(!backend->modified());
         QInputMethodEvent commit;
         commit.setCommitString("- 中文");
         QCoreApplication::sendEvent(window, &commit);
-        QVERIFY(backend.modified());
+        QVERIFY(backend->modified());
         QTest::keyClick(window, Qt::Key_Return);
         QVERIFY(source->toPlainText().endsWith("- 中文\n- "));
         QTest::keyClick(window, Qt::Key_J);
         QVERIFY(!doc->toPlainText().contains("中文"));
         QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
         QTRY_VERIFY(doc->toPlainText().contains("中文"));
-        QVERIFY(backend.modified());
+        QVERIFY(backend->modified());
         QVERIFY(page->property("contentY").toReal() > 0);
         QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
         QTRY_VERIFY(input->hasActiveFocus());
@@ -584,46 +644,55 @@ class OmarkTests : public QObject {
         QVERIFY(!source->toPlainText().endsWith("j"));
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
         QVERIFY(source->toPlainText().endsWith("j"));
-        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
-        auto *unsaved = window->findChild<QObject *>("unsaved");
+        // Closing a modified tab asks first; canceling keeps it.
+        const int tabs = tabCount(window);
+        QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
+        auto *unsaved = popup(window, "unsaved");
         QTRY_VERIFY(unsaved->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!unsaved->property("visible").toBool());
-        QVERIFY(backend.modified());
+        QCOMPARE(tabCount(window), tabs);
+        QVERIFY(backend->modified());
         picker.url = QUrl::fromLocalFile(dir.filePath("copy.md"));
         QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
-        QTRY_COMPARE(backend.name(), "copy.md");
-        QVERIFY(!backend.modified());
+        QTRY_COMPARE(backend->name(), "copy.md");
+        QVERIFY(!backend->modified());
         QFile copy(picker.url.toLocalFile());
         QVERIFY(copy.open(QIODevice::ReadOnly));
         QCOMPARE(copy.readAll(), source->toPlainText().toUtf8());
+        // Ctrl+N starts the new file in a tab of its own.
         QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
-        QTRY_VERIFY(window->property("editing").toBool());
-        QVERIFY(backend.editorText().isEmpty());
+        QCOMPARE(tabCount(window), tabs + 1);
+        tab = current(window);
+        backend = backendOf(window);
+        unsaved = popup(window, "unsaved");
+        QTRY_VERIFY(tab->property("editing").toBool());
+        QVERIFY(backend->editorText().isEmpty());
         QTest::keyClick(window, Qt::Key_B, Qt::ControlModifier);
-        QCOMPARE(backend.editorText(), "****");
+        QCOMPARE(backend->editorText(), "****");
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
-        QVERIFY(!backend.modified());
+        QVERIFY(!backend->modified());
         QTest::keyClick(window, Qt::Key_A);
         QVERIFY(!window->close());
         QTRY_VERIFY(unsaved->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!unsaved->property("visible").toBool());
-        QCOMPARE(backend.editorText(), "a");
-        backend.open(QUrl::fromLocalFile(path));
+        QCOMPARE(backend->editorText(), "a");
+        backend->open(QUrl::fromLocalFile(path));
         QTRY_VERIFY(unsaved->property("opened").toBool());
         auto *discard = unsaved->findChild<QObject *>("discard");
         QVERIFY(discard && QMetaObject::invokeMethod(discard, "click"));
-        QTRY_COMPARE(backend.name(), "示例.md");
+        QTRY_COMPARE(backend->name(), "示例.md");
         QTRY_VERIFY(!unsaved->property("visible").toBool());
+        QCOMPARE(current(window), tab);
         QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
-        QTRY_VERIFY(window->property("editing").toBool());
+        QTRY_VERIFY(tab->property("editing").toBool());
         QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
-        auto *query = item(window->contentItem(), "query");
+        auto *query = item(tab, "query");
         QTRY_VERIFY(query->hasActiveFocus());
         QTest::keyClick(window, Qt::Key_H);
         QTest::keyClick(window, Qt::Key_T);
-        auto *draft = item(window->contentItem(), "editor");
+        auto *draft = item(tab, "editor");
         draft->forceActiveFocus();
         QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
         QTest::keyClick(window, Qt::Key_A);
@@ -632,7 +701,7 @@ class OmarkTests : public QObject {
         QCOMPARE(draft->property("selectedText").toString(), "ht");
         QTest::keyClick(window, Qt::Key_Escape);
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
-        QVERIFY(!backend.modified());
+        QVERIFY(!backend->modified());
         QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
         QElapsedTimer latency;
         latency.start();
@@ -641,35 +710,43 @@ class OmarkTests : public QObject {
             QCoreApplication::processEvents();
         }
         qInfo() << "Key dispatch + pending events (us/key)" << latency.nsecsElapsed() / 80000;
-        QVERIFY(backend.editorText().startsWith(QString(80, 'x')));
+        QVERIFY(backend->editorText().startsWith(QString(80, 'x')));
         QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
-        QVERIFY(!backend.modified());
+        QVERIFY(!backend->modified());
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
-        QVERIFY(backend.modified());
+        QVERIFY(backend->modified());
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
-        QVERIFY(!backend.modified());
+        QVERIFY(!backend->modified());
+        // Closing a modified tab can save it first; then the tab is gone.
         QTest::keyClick(window, Qt::Key_A);
-        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        const QString text = backend->editorText();
+        QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
         QTRY_VERIFY(unsaved->property("opened").toBool());
         auto *save = unsaved->findChild<QObject *>("confirmSave");
         QVERIFY(save && QMetaObject::invokeMethod(save, "click"));
-        QTRY_VERIFY(!unsaved->property("visible").toBool());
-        QVERIFY(window->property("editing").toBool());
-        QVERIFY(backend.editorText().isEmpty());
+        QTRY_COMPARE(tabCount(window), tabs);
+        QFile written(path);
+        QVERIFY(written.open(QIODevice::ReadOnly));
+        QCOMPARE(written.readAll(), text.toUtf8());
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        tab = current(window);
+        backend = backendOf(window);
+        QTRY_VERIFY(tab->property("editing").toBool());
+        QVERIFY(backend->editorText().isEmpty());
         QTest::keyClick(window, Qt::Key_X);
-        QCOMPARE(backend.editorText(), "x");
+        QCOMPARE(backend->editorText(), "x");
         picker.url = QUrl::fromLocalFile(dir.filePath("new.md"));
         QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
-        QTRY_COMPARE(backend.name(), "new.md");
-        QVERIFY(!backend.modified());
+        QTRY_COMPARE(backend->name(), "new.md");
+        QVERIFY(!backend->modified());
         QVERIFY(write(picker.url.toLocalFile(), "external"));
         QTest::keyClick(window, Qt::Key_Y);
         QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
-        QTRY_VERIFY(window->findChild<QObject *>("error")->property("opened").toBool());
-        QTRY_VERIFY(!backend.diskNotice().isEmpty());
-        QVERIFY(item(window->contentItem(), "diskNotice")->height() > 0);
-        QVERIFY(backend.modified());
-        QCOMPARE(backend.editorText(), "xy");
+        QTRY_VERIFY(popup(window, "error")->property("opened").toBool());
+        QTRY_VERIFY(!backend->diskNotice().isEmpty());
+        QVERIFY(item(tab, "diskNotice")->height() > 0);
+        QVERIFY(backend->modified());
+        QCOMPARE(backend->editorText(), "xy");
     }
 
 private slots:
@@ -679,6 +756,7 @@ private slots:
         QTemporaryDir dir;
         TestPicker picker;
         Backend backend(picker);
+        connect(&backend, &Backend::openRequested, &backend, [&backend](const QUrl &url) { backend.open(url); });
         QSignalSpy errors(&backend, &Backend::failed);
         QSignalSpy loaded(&backend, &Backend::loaded);
         const QString path = dir.filePath("a b.md");
@@ -1007,42 +1085,14 @@ private slots:
     }
 
     void windowLoadsAndAnswersTheKeyboard() {
-        // A temp language and theme, so the test never depends on the desktop's.
-        QTemporaryDir dir;
-        Translator translator(dir.path() + "/language");
-        QCoreApplication::installTranslator(&translator);
-        Theme theme(dir.path());
-        TestPicker picker;
-        Backend backend(picker);
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        checkLibrary(window, s.library, s.picker, s.dir);
+        checkTextFiles(window, *backendOf(window), s.picker, s.dir);
+        checkWrap(window, *backendOf(window), s.dir);
 
-        Library library(dir.filePath("library.json"));
-        QQmlApplicationEngine engine;
-        engine.addImageProvider("preview", new PreviewProvider(backend));
-        QStringList warnings;
-        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
-            for (const auto &error : errors)
-                warnings << error.toString();
-        });
-        engine.rootContext()->setContextProperty("translator", &translator);
-        engine.rootContext()->setContextProperty("theme", &theme);
-        engine.rootContext()->setContextProperty("backend", &backend);
-        engine.rootContext()->setContextProperty("library", &library);
-        engine.rootContext()->setContextProperty("openingFile", false);
-        engine.load(QUrl("qrc:/Main.qml"));
-        QVERIFY(!engine.rootObjects().isEmpty());
-        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
-        QVERIFY(window);
-        QVERIFY(QTest::qWaitForWindowExposed(window));
-        window->requestActivate();
-        QVERIFY(QTest::qWaitForWindowActive(window));
-        checkLibrary(window, backend, library, picker, dir);
-        checkTextFiles(window, backend, picker, dir);
-        checkWrap(window, backend, dir);
-
-        auto *body = item(window->contentItem(), "body");
-        QVERIFY(body);
-        auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
-        const auto path = dir.filePath("示例.md");
+        const auto path = s.dir.filePath("示例.md");
         const QByteArray md = "**文字** 与 [link](https://example.org)\n\n"
                               "![说明](https://example.org/a)![图](file:///test)\n\n"
                               "> Hello\n\n| A | B |\n|:---|:---|\n| 表格值 | 2 |\n\n<em>test</em>\n\n"
@@ -1052,8 +1102,16 @@ private slots:
                                  "`https://code.test` [禁止](javascript:noop)\n\n```\nhttps://block.test\n```\n\n"
                                  "## 章节\n\n## 章节\n\n";
         QVERIFY(write(path, links + md + QByteArray("一行正文\n\n").repeated(200)));
-        picker.url = QUrl::fromLocalFile(path);
+        // A file not open yet gets a new tab.
+        const int tabs = tabCount(window);
+        s.picker.url = QUrl::fromLocalFile(path);
         QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_COMPARE(backendOf(window)->path(), path);
+        QCOMPARE(tabCount(window), tabs + 1);
+        Backend &backend = *backendOf(window);
+        auto *body = find(window, "body");
+        QVERIFY(body);
+        auto *doc = body->property("textDocument").value<QQuickTextDocument *>()->textDocument();
         QTRY_COMPARE(doc->firstBlock().text(), QString("你好"));
         QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), 1);
         QVERIFY(doc->toPlainText().contains("<em>test</em>"));
@@ -1065,7 +1123,7 @@ private slots:
         QCOMPARE(code.currentFrame(), doc->find("A --> B").currentFrame());
         auto *table = doc->find("表格值").currentTable();
         QVERIFY(table);
-        auto *page = item(window->contentItem(), "page");
+        auto *page = find(window, "page");
         QVERIFY(page);
         QCOMPARE(table->cellAt(0, 0).firstCursorPosition().block().text(), "A");
         checkLinks(window, body, backend);
@@ -1083,17 +1141,226 @@ private slots:
         QFile saved(path);
         QVERIFY(saved.open(QIODevice::ReadOnly));
         QCOMPARE(saved.readAll(), backend.source().toUtf8());
-        auto *help = window->findChild<QObject *>("help");
+        auto *help = popup(window, "help");
         QTest::keyClick(window, Qt::Key_F1);
         QTRY_VERIFY(help->property("opened").toBool());
         // A Material popup animates out: `opened` drops at once, `visible` after.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
 
-        checkReadingTools(window, backend, dir);
-        checkEditor(window, backend, picker, dir, path);
-        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
-        QCoreApplication::removeTranslator(&translator);
+        checkReadingTools(window, backend, s.dir);
+        checkEditor(window, s.picker, s.dir, path);
+        QVERIFY2(s.warnings.isEmpty(), qPrintable(s.warnings.join('\n')));
+    }
+
+    void tabsKeepTheirOwnState() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        const auto a = s.dir.filePath("a.md"), b = s.dir.filePath("b.txt");
+        QVERIFY(write(a, "# Alpha\n\n" + QByteArray("alpha 正文\n\n").repeated(300)));
+        QVERIFY(write(b, "beta " + QByteArray("words ").repeated(100) + "\n"));
+        QCOMPARE(tabCount(window), 1);
+        auto *first = current(window);
+        // Ctrl+O fills the home page; another file gets a tab of its own.
+        s.picker.url = QUrl::fromLocalFile(a);
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_COMPARE(backendOf(window)->path(), a);
+        QCOMPARE(current(window), first);
+        QVERIFY(QMetaObject::invokeMethod(window, "openPath", Q_ARG(QString, b)));
+        QTRY_COMPARE(backendOf(window)->path(), b);
+        QCOMPARE(tabCount(window), 2);
+        auto *second = current(window);
+        auto *firstBackend = first->property("backend").value<Backend *>();
+        auto *secondBackend = backendOf(window);
+        // Every way of opening a file already open switches to its tab.
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_COMPARE(current(window), first);
+        QVERIFY(QMetaObject::invokeMethod(window, "openUrl", Q_ARG(QUrl, QUrl::fromLocalFile(b))));
+        QCOMPARE(current(window), second);
+        QVERIFY(QMetaObject::invokeMethod(window, "openPath", Q_ARG(QString, s.dir.path() + "/./a.md")));
+        QCOMPARE(current(window), first);
+        QCOMPARE(tabCount(window), 2);
+
+        // Each tab keeps its own position, search, mode, draft, undo and wrap.
+        auto *firstPage = item(first, "page");
+        firstPage->setProperty("contentY", 800);
+        QTest::keyClick(window, Qt::Key_Tab, Qt::ControlModifier);
+        QCOMPARE(current(window), second);
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(item(second, "query")->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_B);
+        QTest::keyClick(window, Qt::Key_E);
+        QTest::keyClick(window, Qt::Key_1, Qt::ControlModifier);
+        QCOMPARE(current(window), first);
+        QCOMPARE(firstPage->property("contentY").toReal(), 800.0);
+        QVERIFY(!item(first, "query")->isVisible());
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(item(first, "editor") && item(first, "editor")->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_X);
+        QVERIFY(firstBackend->modified());
+        clickItem(window, item(window->contentItem(), "tab1"));
+        QCOMPARE(current(window), second);
+        auto *query = item(second, "query");
+        QVERIFY(query->isVisible());
+        QCOMPARE(query->property("text").toString(), "be");
+        QVERIFY(!second->property("editing").toBool());
+        QVERIFY(!secondBackend->modified());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!query->isVisible());
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(item(second, "editor") && item(second, "editor")->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Y);
+        QTest::keyClick(window, Qt::Key_Z, Qt::AltModifier);
+        QVERIFY(!second->property("wordWrap").toBool());
+        QVERIFY(first->property("wordWrap").toBool());
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY(!secondBackend->modified());
+        QVERIFY(firstBackend->editorText().endsWith("x"));
+
+        // A tab reloading in the background leaves the focus where the user types.
+        clickItem(window, item(window->contentItem(), "tab0"));
+        QCOMPARE(current(window), first);
+        auto *editor = item(first, "editor");
+        QTRY_VERIFY(editor->hasActiveFocus());
+        QVERIFY(write(b, "beta changed\n"));
+        QTRY_COMPARE(secondBackend->source(), "beta changed\n");
+        QTest::qWait(100);
+        QCOMPARE(current(window), first);
+        QVERIFY(editor->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY(!firstBackend->modified());
+
+        // Ctrl+T opens a home page, which Ctrl+N fills before opening another;
+        // Ctrl+W and a middle click close an unmodified tab at once.
+        QTest::keyClick(window, Qt::Key_T, Qt::ControlModifier);
+        QCOMPARE(tabCount(window), 3);
+        auto *third = current(window);
+        QVERIFY(third != first && third != second);
+        QVERIFY(backendOf(window)->name().isEmpty());
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QCOMPARE(current(window), third);
+        QTRY_VERIFY(third->property("editing").toBool());
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QCOMPARE(tabCount(window), 4);
+        QTRY_VERIFY(current(window)->property("editing").toBool());
+        QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
+        QCOMPARE(tabCount(window), 3);
+        QCOMPARE(current(window), third);
+        QTest::keyClick(window, Qt::Key_Tab, Qt::ControlModifier | Qt::ShiftModifier);
+        QCOMPARE(current(window), second);
+        QTest::keyClick(window, Qt::Key_9, Qt::ControlModifier);
+        QCOMPARE(current(window), third);
+        QPointer<Backend> closed = backendOf(window);
+        clickItem(window, item(window->contentItem(), "tab2"), Qt::MiddleButton);
+        QCOMPARE(tabCount(window), 2);
+        QCOMPARE(current(window), second);
+        QTRY_VERIFY(closed.isNull());
+        QVERIFY2(s.warnings.isEmpty(), qPrintable(s.warnings.join('\n')));
+    }
+
+    void failedSaveStopsQuit() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_X);
+        auto *draft = backendOf(window);
+        QTest::keyClick(window, Qt::Key_T, Qt::ControlModifier);
+        s.picker.url = QUrl::fromLocalFile(s.dir.filePath("missing/draft.md"));
+        QTest::keyClick(window, Qt::Key_Q, Qt::ControlModifier);
+        auto *dialog = popup(window, "unsaved");
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(dialog->findChild<QObject *>("confirmSave"), "click"));
+        QTRY_VERIFY(popup(window, "error")->property("opened").toBool());
+        QVERIFY(window->isVisible());
+        QCOMPARE(tabCount(window), 2);
+        QCOMPARE(backendOf(window), draft);
+        QCOMPARE(draft->editorText(), "x");
+        QVERIFY(draft->modified());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!popup(window, "error")->property("visible").toBool());
+        s.picker.url = QUrl::fromLocalFile(s.dir.filePath("draft.md"));
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QVERIFY(!draft->modified());
+        QCOMPARE(tabCount(window), 2);
+        QVERIFY(window->isVisible());
+    }
+
+    void closingAsksForEachModifiedTab() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        QStringList paths;
+        for (const char *name : {"a.md", "b.md", "c.md"}) {
+            paths << s.dir.filePath(name);
+            QVERIFY(write(paths.last(), "# " + QByteArray(name) + "\n"));
+        }
+        auto edit = [window](Qt::Key key) {
+            QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+            QTRY_VERIFY(find(window, "editor") && find(window, "editor")->hasActiveFocus());
+            QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+            QTest::keyClick(window, key);
+        };
+        auto dialog = [window] { return popup(window, "unsaved"); };
+        // Closing the last document leaves a home page.
+        QVERIFY(QMetaObject::invokeMethod(window, "openPath", Q_ARG(QString, paths[0])));
+        QTRY_COMPARE(backendOf(window)->path(), paths[0]);
+        QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
+        QCOMPARE(tabCount(window), 1);
+        QVERIFY(backendOf(window)->name().isEmpty());
+
+        for (const auto &path : paths) {
+            QVERIFY(QMetaObject::invokeMethod(window, "openPath", Q_ARG(QString, path)));
+            QTRY_COMPARE(backendOf(window)->path(), path);
+        }
+        QCOMPARE(tabCount(window), 3);
+        QTest::keyClick(window, Qt::Key_1, Qt::ControlModifier);
+        edit(Qt::Key_X);
+        QTest::keyClick(window, Qt::Key_3, Qt::ControlModifier);
+        QCOMPARE(backendOf(window)->path(), paths[2]);
+        edit(Qt::Key_Z);
+        QTest::keyClick(window, Qt::Key_T, Qt::ControlModifier);
+        clickItem(window, item(window->contentItem(), "tab3"), Qt::MiddleButton);
+        QCOMPARE(tabCount(window), 3);
+        // A middle click on a modified tab shows it and asks; canceling keeps it.
+        clickItem(window, item(window->contentItem(), "tab0"), Qt::MiddleButton);
+        QCOMPARE(backendOf(window)->path(), paths[0]);
+        QTRY_VERIFY(dialog()->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog()->property("visible").toBool());
+        QCOMPARE(tabCount(window), 3);
+        QVERIFY(backendOf(window)->modified());
+
+        // Quitting asks for each modified tab in turn and skips the others:
+        // discarding drops a, canceling at c stops.
+        QTest::keyClick(window, Qt::Key_2, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Q, Qt::ControlModifier);
+        QCOMPARE(backendOf(window)->path(), paths[0]);
+        QTRY_VERIFY(dialog()->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(dialog()->findChild<QObject *>("discard"), "click"));
+        QTRY_COMPARE(backendOf(window)->path(), paths[2]);
+        QCOMPARE(tabCount(window), 2);
+        QTRY_VERIFY(dialog()->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog()->property("visible").toBool());
+        QTest::qWait(50);
+        QVERIFY(window->isVisible());
+        QCOMPARE(tabCount(window), 2);
+        QFile kept(paths[0]);
+        QVERIFY(kept.open(QIODevice::ReadOnly));
+        QCOMPARE(kept.readAll(), QByteArray("# a.md\n"));
+        // Saving the last one lets the window close.
+        QTest::keyClick(window, Qt::Key_Q, Qt::ControlModifier);
+        QTRY_VERIFY(dialog()->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(dialog()->findChild<QObject *>("confirmSave"), "click"));
+        QTRY_VERIFY(!window->isVisible());
+        QFile saved(paths[2]);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), QByteArray("# c.md\nz"));
+        QVERIFY2(s.warnings.isEmpty(), qPrintable(s.warnings.join('\n')));
     }
 };
 

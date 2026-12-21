@@ -11,9 +11,8 @@
 #include <QTimer>
 #include <QUrl>
 
-#include "backend.h"
+#include "documents.h"
 #include "library.h"
-#include "portalfilepicker.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -45,31 +44,27 @@ int main(int argc, char *argv[]) {
     QCommandLineParser parser;
     parser.addHelpOption();
     parser.addVersionOption();
-    parser.addPositionalArgument("file", "Markdown or UTF-8 text", "[file]");
+    parser.addPositionalArgument("file", "Markdown or UTF-8 text", "[file...]");
     parser.process(app);
     const auto files = parser.positionalArguments();
-    if (files.size() > 1)
-        parser.showHelp(1);
 
     Theme theme;
-    PortalFilePicker picker;
-    Backend backend(picker);
     Library library;
 
     QQmlApplicationEngine engine;
-    engine.addImageProvider("preview", new PreviewProvider(backend));
+    Documents documents(engine);
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
-    engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("documents", &documents);
     engine.rootContext()->setContextProperty("library", &library);
-    engine.rootContext()->setContextProperty("openingFile", !files.isEmpty());
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
 
-    if (!files.isEmpty())
-        backend.open(QUrl::fromLocalFile(QFileInfo(files.first()).absoluteFilePath()));
+    QObject *window = engine.rootObjects().constFirst();
+    for (const QString &file : files)
+        QMetaObject::invokeMethod(window, "openPath", Q_ARG(QString, QFileInfo(file).absoluteFilePath()));
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
@@ -83,8 +78,7 @@ int main(int argc, char *argv[]) {
         for (int i = 0; i < keys.size(); ++i) {
             QTimer::singleShot(800 + i * 300, &app, [&engine, key = QKeySequence(keys[i])] {
                 for (QObject *shortcut : engine.rootObjects().constFirst()->findChildren<QObject *>()) {
-                    if (qstrcmp(shortcut->metaObject()->className(), "QQuickShortcut") != 0
-                        || !shortcut->property("enabled").toBool())
+                    if (!shortcut->inherits("QQuickShortcut") || !shortcut->property("enabled").toBool())
                         continue;
                     auto sequences = shortcut->property("sequences").toList();
                     sequences.append(shortcut->property("sequence"));

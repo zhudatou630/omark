@@ -58,6 +58,12 @@
   "Start / end": "开头 / 结尾",
   "Text size": "字号",
   "Turn page": "翻页",
+  "New tab": "新建标签页",
+  "Close tab": "关闭标签页",
+  "Next / previous tab": "下一个 / 上一个标签页",
+  "Switch tab": "切换标签页",
+  "Home": "首页",
+  "Quit": "退出",
   "Word wrap": "自动换行",
   "View source": "查看源码"
 }

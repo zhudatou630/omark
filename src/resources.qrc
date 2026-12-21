@@ -1,6 +1,8 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file>DocumentPage.qml</file>
+        <file>TabStrip.qml</file>
         <file>Editor.qml</file>
         <file>FileList.qml</file>
         <file>SmoothPage.qml</file>

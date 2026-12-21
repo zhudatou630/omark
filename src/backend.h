@@ -83,6 +83,8 @@ signals:
     void nameChanged();
     void modifiedChanged();
     void confirmOpen(const QUrl &url);
+    // The file chooser picked a file; the window decides which tab opens it.
+    void openRequested(const QUrl &url);
     void saved();
     void canceled();
     void previewReady(bool changed);

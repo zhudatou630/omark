@@ -130,11 +130,14 @@ Backend::Backend(FilePicker &picker) : m_picker(picker) {
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, &m_settle, qOverload<>(&QTimer::start));
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, &m_settle, qOverload<>(&QTimer::start));
     connect(&m_settle, &QTimer::timeout, this, &Backend::checkDisk);
+    // A picker may be shared between backends: only the one that asked handles the reply.
     connect(&picker, &FilePicker::openSelected, this, [this](const QUrl &url) {
+        if (!m_picking) return;
         setPicking(false);
-        open(url);
+        emit openRequested(url);
     });
     connect(&picker, &FilePicker::folderSelected, this, [this](const QString &path) {
+        if (!m_picking) return;
         setPicking(false);
         emit folderSelected(path);
     });
@@ -147,10 +150,12 @@ Backend::Backend(FilePicker &picker) : m_picker(picker) {
             writeFile(url.toLocalFile());
     });
     connect(&picker, &FilePicker::canceled, this, [this] {
+        if (!m_picking) return;
         setPicking(false);
         emit canceled();
     });
     connect(&picker, &FilePicker::failed, this, [this] {
+        if (!m_picking) return;
         setPicking(false);
         emit failed(tr("Cannot open the file chooser"));
     });
