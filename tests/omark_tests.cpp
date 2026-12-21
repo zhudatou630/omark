@@ -263,14 +263,134 @@ class OmarkTests : public QObject {
         const auto turn = y();
         wheel(120, 10);
         QVERIFY(y() < turn);
+        auto padStep = [page](Qt::ScrollPhase phase, qreal dy, double now) {
+            QMetaObject::invokeMethod(page, "padStep", Q_ARG(int, int(phase)), Q_ARG(qreal, dy), Q_ARG(double, now));
+        };
         wheel(0, 0, Qt::ScrollBegin);
         const auto start = y();
         wheel(-180, -15, Qt::ScrollUpdate);
         QCOMPARE(y(), start + 15);
         wheel(60, 5, Qt::ScrollUpdate);
-        wheel(0, 0, Qt::ScrollEnd);
-        QTest::qWait(60);
         QCOMPARE(y(), start + 10);
+        wheel(0, 0, Qt::ScrollEnd);
+        QMetaObject::invokeMethod(page, "stopGlide");
+
+        // Subpixel Wayland deltas (including error-diffused pixelDelta jumps like (1, 3))
+        // sum to the exact angleDelta / 12 displacement without double-counting.
+        const auto subStart = y();
+        wheel(0, 0, Qt::ScrollBegin);
+        wheel(-3, 0, Qt::ScrollUpdate);
+        wheel(-3, -1, Qt::ScrollUpdate);
+        wheel(-3, 0, Qt::ScrollUpdate);
+        wheel(-3, 0, Qt::ScrollUpdate);
+        wheel(0, 0, Qt::ScrollEnd);
+        QMetaObject::invokeMethod(page, "stopGlide");
+        QVERIFY(qAbs(y() - (subStart + 1.0)) < 0.01);
+
+        // Non-Wayland backends use native pixelDelta (e.g. Cocoa 1:2 ratio).
+        const bool wasWayland = page->property("waylandScroll").toBool();
+        page->setProperty("waylandScroll", false);
+        qreal cocoaDelta = 0;
+        QMetaObject::invokeMethod(page, "gestureDelta", Q_RETURN_ARG(qreal, cocoaDelta), Q_ARG(qreal, 1.0), Q_ARG(qreal, 2.0));
+        page->setProperty("waylandScroll", wasWayland);
+        QCOMPARE(cocoaDelta, 1.0);
+
+        // Deterministic momentum coasting, click-to-stop (read mode), and gesture cancellation.
+        padStep(Qt::ScrollBegin, 0, 1000);
+        padStep(Qt::ScrollUpdate, -24, 1000);
+        padStep(Qt::ScrollUpdate, -24, 1016);
+        padStep(Qt::ScrollUpdate, -24, 1032);
+        const auto atRelease = y();
+        padStep(Qt::ScrollEnd, 0, 1040);
+        QTRY_VERIFY_WITH_TIMEOUT(y() > atRelease + 40.0, 500);
+        if (!editing) {
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, QPoint(300, 225));
+        } else {
+            wheel(-12, -1, Qt::ScrollUpdate);
+        }
+        const auto stopped = y();
+        QTest::qWait(60);
+        QCOMPARE(y(), stopped);
+        if (editing)
+            wheel(0, 0, Qt::ScrollEnd);
+
+        // Pause (>80 ms) followed by a tiny nudge must NOT revive old high velocity.
+        padStep(Qt::ScrollBegin, 0, 2000);
+        padStep(Qt::ScrollUpdate, -24, 2000);
+        padStep(Qt::ScrollUpdate, -24, 2016);
+        padStep(Qt::ScrollUpdate, -1, 2316);
+        const auto afterNudge = y();
+        padStep(Qt::ScrollEnd, 0, 2326);
+        QTest::qWait(60);
+        QCOMPARE(y(), afterNudge);
+
+        // Backward clock jump does not trigger spurious coasting.
+        padStep(Qt::ScrollBegin, 0, 3000);
+        padStep(Qt::ScrollUpdate, -24, 3000);
+        padStep(Qt::ScrollUpdate, -24, 3016);
+        padStep(Qt::ScrollUpdate, -2, 2990);
+        const auto afterClockJump = y();
+        padStep(Qt::ScrollEnd, 0, 2995);
+        QTest::qWait(60);
+        QCOMPARE(y(), afterClockJump);
+
+        // Reversed delta on ScrollEnd cancels forward momentum.
+        padStep(Qt::ScrollBegin, 0, 4000);
+        padStep(Qt::ScrollUpdate, -24, 4000);
+        padStep(Qt::ScrollUpdate, -24, 4016);
+        const auto beforeRevEnd = y();
+        padStep(Qt::ScrollEnd, 5, 4024);
+        QTest::qWait(60);
+        QCOMPARE(y(), beforeRevEnd - 5.0);
+
+        // Native ScrollMomentum suppresses custom coasting on ScrollEnd.
+        padStep(Qt::ScrollBegin, 0, 5000);
+        padStep(Qt::ScrollUpdate, -24, 5000);
+        padStep(Qt::ScrollUpdate, -24, 5016);
+        padStep(Qt::ScrollMomentum, -10, 5032);
+        const auto afterMomentum = y();
+        padStep(Qt::ScrollEnd, 0, 5048);
+        QTest::qWait(60);
+        QCOMPARE(y(), afterMomentum);
+
+        // External navigation (scrollTo / scrollBy) cancels pending gesture velocity,
+        // and a late zero-delta ScrollEnd does not interrupt a newly started scrollBy glide.
+        padStep(Qt::ScrollBegin, 0, 6000);
+        padStep(Qt::ScrollUpdate, -24, 6000);
+        padStep(Qt::ScrollUpdate, -24, 6016);
+        QMetaObject::invokeMethod(page, "scrollTo", Q_ARG(qreal, 0.0));
+        padStep(Qt::ScrollEnd, 0, 6024);
+        QTest::qWait(60);
+        QCOMPARE(y(), 0.0);
+
+        padStep(Qt::ScrollBegin, 0, 6500);
+        padStep(Qt::ScrollUpdate, -24, 6500);
+        padStep(Qt::ScrollUpdate, -24, 6516);
+        const auto beforeKeyGlide = y();
+        QMetaObject::invokeMethod(page, "scrollBy", Q_ARG(qreal, 60.0));
+        padStep(Qt::ScrollEnd, 0, 6524);
+        QTRY_COMPARE_WITH_TIMEOUT(y(), beforeKeyGlide + 60.0, 1000);
+
+        // Coasting near the top and bottom bounds stops cleanly at the bound.
+        page->setProperty("contentY", 80.0);
+        padStep(Qt::ScrollBegin, 0, 7000);
+        padStep(Qt::ScrollUpdate, 24, 7000);
+        padStep(Qt::ScrollUpdate, 24, 7016);
+        padStep(Qt::ScrollEnd, 0, 7024);
+        QTRY_VERIFY_WITH_TIMEOUT(y() == 0.0 && !page->property("scrolling").toBool(), 500);
+        // Releasing while already at the top bound does not start an empty coast animation.
+        padStep(Qt::ScrollBegin, 0, 7500);
+        padStep(Qt::ScrollUpdate, 24, 7500);
+        padStep(Qt::ScrollUpdate, 24, 7516);
+        padStep(Qt::ScrollEnd, 0, 7524);
+        QVERIFY(y() == 0.0 && !page->property("scrolling").toBool());
+        const qreal maxY = page->property("contentHeight").toReal() - page->height();
+        page->setProperty("contentY", maxY - 80.0);
+        padStep(Qt::ScrollBegin, 0, 8000);
+        padStep(Qt::ScrollUpdate, -24, 8000);
+        padStep(Qt::ScrollUpdate, -24, 8016);
+        padStep(Qt::ScrollEnd, 0, 8024);
+        QTRY_VERIFY_WITH_TIMEOUT(qAbs(y() - maxY) < 0.5 && !page->property("scrolling").toBool(), 500);
         if (editing) {
             wheel(-120, -10);
             QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
@@ -528,6 +648,12 @@ class OmarkTests : public QObject {
                           Qt::ShiftModifier, Qt::NoScrollPhase, false);
         QCoreApplication::sendEvent(window, &wheel);
         QVERIFY(page->property("contentX").toReal() > 0);
+        // Shift + vertical phased touchpad gesture also scrolls horizontally.
+        const qreal xBeforePad = page->property("contentX").toReal();
+        QWheelEvent shiftPad(point, window->mapToGlobal(point), {0, -15}, {0, -180}, Qt::NoButton,
+                             Qt::ShiftModifier, Qt::ScrollUpdate, false, Qt::MouseEventSynthesizedBySystem);
+        QCoreApplication::sendEvent(window, &shiftPad);
+        QCOMPARE(page->property("contentX").toReal(), xBeforePad + 15.0);
         QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
         QTRY_VERIFY(item(root, "query")->hasActiveFocus());
         for (auto key : {Qt::Key_X, Qt::Key_Y, Qt::Key_Z}) QTest::keyClick(window, key);

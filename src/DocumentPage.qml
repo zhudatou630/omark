@@ -953,6 +953,7 @@ FocusScope {
                     }
                 }
                 TapHandler {
+                    onPressedChanged: if (pressed) page.stopGlide()
                     onDoubleTapped: point => {
                         const p = point.position
                         if (win.available && !body.linkAt(p.x, p.y)) win.enterEditor(body.positionAt(p.x, p.y))
