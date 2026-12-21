@@ -1406,6 +1406,182 @@ private slots:
         QVERIFY(box->mapToScene({0, box->height()}).y() > window->height());
     }
 
+    void scrollBandSnapsWithHysteresis() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        const auto path = s.dir.filePath("banded.md");
+        QByteArray content = "```cpp\nint first = 0;\n```\n\n";
+        for (int i = 0; i < 400; ++i)
+            content += "# Section " + QByteArray::number(i) + "\n\n段落正文内容 " + QByteArray::number(i) + "\n\n";
+        content += "```cpp\nint last = 1;\n```\n";
+        QVERIFY(write(path, content));
+        backendOf(window)->openPath(path);
+        QTRY_COMPARE(backendOf(window)->path(), path);
+
+        auto *page = find(window, "page");
+        auto *body = find(window, "body");
+        QVERIFY(body->flags().testFlag(QQuickItem::ItemObservesViewport));
+        QCOMPARE(body->property("renderType").toInt(), 1); // TextEdit.NativeRendering
+        // Top code header must stay unclipped when the document starts with a code block.
+        QTRY_VERIFY(item(body, "copyCode"));
+        QVERIFY(page->property("bandY").toReal() <= body->y());
+
+        auto checkBand = [](QQuickItem *view) {
+            const qreal h = view->height();
+            const qreal mid = view->property("contentHeight").toReal() * 0.4;
+            view->setProperty("contentY", mid);
+            const qreal baseY = view->property("bandY").toReal();
+            const qreal baseH = view->property("bandHeight").toReal();
+            QVERIFY(baseY <= mid && baseY + baseH >= mid + h);
+            // Small oscillations around the current view stay inside the band without shifting it.
+            view->setProperty("contentY", mid + 40);
+            view->setProperty("contentY", mid - 40);
+            QCOMPARE(view->property("bandY").toReal(), baseY);
+            // Scrolling past the lookahead margin shifts the band forward and keeps backward hysteresis.
+            view->setProperty("contentY", baseY + baseH - h);
+            const qreal shiftedY = view->property("bandY").toReal();
+            QVERIFY(shiftedY > baseY);
+            view->setProperty("contentY", view->property("contentY").toReal() - 40);
+            QCOMPARE(view->property("bandY").toReal(), shiftedY);
+        };
+        checkBand(page);
+
+        // Trailing code block padding stays inside the band at the bottom of the document.
+        const qreal endY = page->property("contentHeight").toReal() - page->height();
+        page->setProperty("contentY", endY);
+        QTRY_VERIFY(find(window, "codeBox"));
+        QVERIFY(page->property("bandY").toReal() + page->property("bandHeight").toReal() >= body->y() + body->height());
+
+        // Editor uses the same clipped band and keeps cursor auto-scrolling working.
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(find(window, "editor") && find(window, "editor")->hasActiveFocus());
+        auto *editPage = find(window, "editPage");
+        auto *editor = find(window, "editor");
+        QVERIFY(editor->flags().testFlag(QQuickItem::ItemObservesViewport));
+        QCOMPARE(editor->property("renderType").toInt(), 1);
+        checkBand(editPage);
+        QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
+        QTRY_COMPARE(editPage->property("contentY").toReal(), 0.0);
+        QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+        QTRY_VERIFY(editPage->property("contentY").toReal() > editPage->property("contentHeight").toReal() - editPage->height() - 10);
+
+        // Huge runs of blank lines must not inflate the clipped band far beyond its target span.
+        const auto blanksPath = s.dir.filePath("blanks.txt");
+        QVERIFY(write(blanksPath, "Start\n" + QByteArray("\n").repeated(12000) + "Finish"));
+        backendOf(window)->openPath(blanksPath);
+        QTRY_COMPARE(backendOf(window)->path(), blanksPath);
+        page->setProperty("contentY", page->property("contentHeight").toReal() * 0.5);
+        QVERIFY(page->property("bandHeight").toReal() <= page->height() * 4.0);
+    }
+
+    void editorBandKeepsTailEditsAndSearchVisible() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        auto hasInkInRect = [window](QQuickItem *item, const QRectF &localRect) {
+            const QImage shot = window->grabWindow();
+            const qreal dpr = window->devicePixelRatio();
+            const QPointF tl = item->mapToScene(localRect.topLeft()) * dpr;
+            const QPointF br = item->mapToScene(localRect.bottomRight()) * dpr;
+            const QRect area = QRect(tl.toPoint(), br.toPoint()).intersected(shot.rect());
+            if (area.isEmpty()) return false;
+            const QRgb bg = shot.pixel(4, shot.height() - 4);
+            for (int y = area.top(); y <= area.bottom(); y += 2)
+                for (int x = area.left(); x <= area.right(); x += 2)
+                    if (shot.pixel(x, y) != bg) return true;
+            return false;
+        };
+
+        auto typeText = [window](const char *text) {
+            for (const char *p = text; *p; ++p)
+                QTest::keyClick(window, *p);
+        };
+
+        // Both a short file and a large (>10k) file ending with a non-empty line and NO trailing newline:
+        // Ctrl+End must render the last line and cursor inside both viewport and band.
+        for (const int repeat : {5, 600}) {
+            const auto path = s.dir.filePath(QString("tail-%1.txt").arg(repeat));
+            QByteArray data;
+            for (int i = 0; i < repeat; ++i)
+                data += "line " + QByteArray::number(i) + " " + QByteArray("padding ").repeated(3) + "\n";
+            data += "TAIL_NO_NEWLINE_MARKER";
+            QVERIFY(write(path, data));
+            backendOf(window)->openPath(path);
+            QTRY_COMPARE(backendOf(window)->path(), path);
+            QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+            QTRY_VERIFY(find(window, "editor") && find(window, "editor")->hasActiveFocus());
+            auto *editPage = find(window, "editPage");
+            auto *editor = find(window, "editor");
+            QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+            const QRectF caret = editor->property("cursorRectangle").toRectF();
+            const qreal caretTop = editor->y() + caret.top();
+            const qreal caretBottom = editor->y() + caret.bottom();
+            const qreal viewTop = editPage->property("contentY").toReal();
+            const qreal bandTop = editPage->property("bandY").toReal();
+            const qreal bandBottom = bandTop + editPage->property("bandHeight").toReal();
+            QVERIFY(caretTop >= viewTop && caretBottom <= viewTop + editPage->height() + 1.0);
+            QVERIFY(caretTop >= bandTop - 1.0 && caretBottom <= bandBottom + 1.0);
+            QRectF lineStart;
+            QMetaObject::invokeMethod(editor, "positionToRectangle", Q_RETURN_ARG(QRectF, lineStart),
+                                      Q_ARG(int, data.size() - 22));
+            QVERIFY(hasInkInRect(editor, QRectF(lineStart.left(), lineStart.top(), 140, lineStart.height())));
+
+            // Appending lines at the end and toggling Alt+Z must keep the new tail inside the band.
+            for (int k = 0; k < 4; ++k) {
+                QTest::keyClick(window, Qt::Key_Return);
+                typeText("ADDED_TAIL_LINE_CONTENT");
+            }
+            QTest::keyClick(window, Qt::Key_Z, Qt::AltModifier);
+            QTest::keyClick(window, Qt::Key_Z, Qt::AltModifier);
+            const QRectF grown = editor->property("cursorRectangle").toRectF();
+            const qreal grownBottom = editor->y() + grown.bottom();
+            const qreal newBandBottom = editPage->property("bandY").toReal() + editPage->property("bandHeight").toReal();
+            QVERIFY(grownBottom <= newBandBottom + 1.0);
+            QVERIFY(hasInkInRect(editor, QRectF(editor->property("leftPadding").toReal(), grown.top(), 140, grown.height())));
+
+            // Searching for a distant keyword in edit mode scrolls it into view while keeping focus in query.
+            if (repeat == 600) {
+                QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
+                QTRY_COMPARE(editPage->property("contentY").toReal(), 0.0);
+                QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+                auto *query = find(window, "query");
+                QTRY_VERIFY(query && query->hasActiveFocus());
+                typeText("TAIL_NO_NEWLINE");
+                QVERIFY(query->hasActiveFocus());
+                const QRectF matchCaret = editor->property("cursorRectangle").toRectF();
+                const qreal matchY = editor->y() + matchCaret.top();
+                const qreal yAfter = editPage->property("contentY").toReal();
+                QVERIFY(yAfter > 1000.0);
+                QVERIFY(matchY >= yAfter && matchY + matchCaret.height() <= yAfter + editPage->height() + 1.0);
+                const qreal bTop = editPage->property("bandY").toReal();
+                const qreal bBot = bTop + editPage->property("bandHeight").toReal();
+                QVERIFY(matchY >= bTop - 1.0 && matchY + matchCaret.height() <= bBot + 1.0);
+                // Clicking the bottom 48 px margin below the last line returns focus to the editor at EOF.
+                editPage->setProperty("contentY", editPage->property("contentHeight").toReal() - editPage->height());
+                const QPoint bottomMargin = editPage->mapToScene({editPage->width() / 2, editPage->height() - 24}).toPoint();
+                QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, bottomMargin);
+                QTRY_VERIFY(editor->hasActiveFocus());
+                QCOMPARE(editor->property("cursorPosition").toInt(), editor->property("length").toInt());
+                // Clicking the top 24 px margin above line 1 also returns focus and moves the caret to line 1.
+                QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+                QTRY_VERIFY(query->hasActiveFocus());
+                editPage->setProperty("contentY", 0.0);
+                const QPoint topMargin = editPage->mapToScene({editPage->width() / 2, 10}).toPoint();
+                QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, topMargin);
+                QTRY_VERIFY(editor->hasActiveFocus());
+                QVERIFY(editor->property("cursorPosition").toInt() < 50);
+                QTest::keyClick(window, Qt::Key_Escape);
+            }
+            // Discard draft edits before opening the next fixture.
+            QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
+            auto *unsaved = popup(window, "unsaved");
+            QTRY_VERIFY(unsaved->property("opened").toBool());
+            QVERIFY(QMetaObject::invokeMethod(unsaved->findChild<QObject *>("discard"), "click"));
+            QTRY_VERIFY(backendOf(window)->name().isEmpty());
+        }
+    }
+
     void hiddenRecentActionsDontInterceptClicks() {
         Session s;
         const auto first = s.dir.filePath("first.md"), second = s.dir.filePath("second.md");

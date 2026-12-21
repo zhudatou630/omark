@@ -549,6 +549,70 @@ QVariantMap Backend::overlays(QQuickTextDocument *target, qreal top, qreal botto
     return {{"quotes", quotes}, {"codes", codes}, {"headers", headers}};
 }
 
+QPointF Backend::snapBand(QQuickTextDocument *target, qreal top, qreal bottom) const {
+    auto *item = target ? qobject_cast<QQuickItem *>(target->parent()) : nullptr;
+    if (!item || !item->flags().testFlag(QQuickItem::ItemObservesViewport))
+        return {top, bottom};
+    auto *doc = target->textDocument();
+    auto *layout = doc ? doc->documentLayout() : nullptr;
+    if (!layout || doc->blockCount() == 0)
+        return {top, bottom};
+    // Blank lines produce no glyph geometry in QQuickTextNode, leaving renderedRegion
+    // narrower than the clip band and triggering a full repaint on every scroll tick.
+    const auto hasContent = [](const QTextBlock &block) {
+        if (!block.isValid() || block.length() <= 1)
+            return false;
+        const auto text = block.text();
+        return std::any_of(text.cbegin(), text.cend(), [](QChar c) { return !c.isSpace(); });
+    };
+    const auto blockAt = [&](qreal y) {
+        const int pos = layout->hitTest({1, qMax(qreal(0), y)}, Qt::FuzzyHit);
+        return pos >= 0 ? doc->findBlock(pos) : doc->firstBlock();
+    };
+    // Cap search across huge blank runs so scrolling never scans the whole document
+    // or inflates the clipped band far beyond its target span.
+    const qreal maxExpand = qMax(qreal(400), (bottom - top) * 0.5);
+    constexpr int maxWalk = 256;
+
+    qreal y0 = top;
+    QTextBlock b0 = blockAt(top);
+    for (int steps = 0; steps < maxWalk && b0.isValid() && b0.previous().isValid(); ++steps) {
+        if (hasContent(b0) && layout->blockBoundingRect(b0).top() <= top)
+            break;
+        b0 = b0.previous();
+    }
+    if (hasContent(b0)) {
+        const QRectF r0 = layout->blockBoundingRect(b0);
+        const qreal inset = qMin(qreal(0.5), r0.height() * 0.25);
+        if (r0.top() <= top && r0.bottom() > top)
+            y0 = qMax(top, r0.top() + inset);
+        else if (r0.top() < top && r0.bottom() >= top - maxExpand)
+            y0 = qMax(r0.top() + inset, r0.bottom() - inset);
+        else if (top <= r0.top() && r0.top() <= 1.0)
+            // Keep strictly inside the first block without clipping a top code header (r0.top() == codeTop).
+            y0 = r0.top() + 0.01;
+    }
+
+    qreal y1 = bottom;
+    QTextBlock b1 = blockAt(bottom);
+    for (int steps = 0; steps < maxWalk && b1.isValid() && b1.next().isValid(); ++steps) {
+        if (hasContent(b1) && layout->blockBoundingRect(b1).bottom() >= bottom)
+            break;
+        b1 = b1.next();
+    }
+    if (hasContent(b1)) {
+        const QRectF r1 = layout->blockBoundingRect(b1);
+        const qreal inset = qMin(qreal(0.5), r1.height() * 0.25);
+        if (r1.top() < bottom && r1.bottom() >= bottom)
+            y1 = qMin(bottom, r1.bottom() - inset);
+        else if (r1.bottom() > bottom && r1.top() <= bottom + maxExpand)
+            y1 = qMin(r1.bottom() - inset, r1.top() + inset);
+        else if (bottom >= r1.bottom() && !b1.next().isValid() && !b1.blockFormat().hasProperty(codeBlockId))
+            y1 = r1.bottom() - 0.01;
+    }
+    return {y0, qMax(y0 + 1.0, y1)};
+}
+
 QTextImageFormat Backend::previewFormat(QTextDocument *doc, const QImage &bitmap, QTextImageFormat image) {
     const QString key = "omark-image:" + QString::number(m_previews.size());
     m_previews.append(bitmap);

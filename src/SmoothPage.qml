@@ -4,7 +4,16 @@ import QtQuick.Controls
 Flickable {
     id: page
     readonly property bool scrolling: wheel.active || glide.running
+    property real bandY: 0
+    property real bandHeight: Math.ceil(height * 2.2)
+    property real bandTop: 0
+    property real bandBottom: 0
+    property var bandSnapper: null
+    signal bandChanged()
     onVisibleChanged: if (!visible) glide.stop()
+    onContentYChanged: syncBand(false)
+    onContentHeightChanged: syncBand(false)
+    onHeightChanged: syncBand(true)
 
     clip: true
     boundsBehavior: Flickable.StopAtBounds
@@ -14,6 +23,46 @@ Flickable {
         onPressedChanged: if (pressed) glide.stop()
     }
 
+    // Keep a clipped window around the viewport with hysteresis, directional lookahead and
+    // block-snapped bounds so QQuickTextEdit never rebuilds on scroll frames inside the band.
+    function syncBand(force: bool): bool {
+        const h = height
+        if (h <= 0) return false
+        const span = Math.ceil(h * 2.2)
+        const margin = Math.min(96, h * 0.15)
+        const y = contentY
+        if (!force && bandBottom > bandTop
+                && (y >= bandTop + margin || bandTop <= 0)
+                && (y + h <= bandBottom - margin || bandBottom >= contentHeight))
+            return false
+        const maxBand = Math.max(0, contentHeight - span)
+        let target
+        if (!force && y + h > bandBottom - margin && y < bandBottom)
+            target = y - h * 0.3
+        else if (!force && y < bandTop + margin && y + h > bandTop)
+            target = y - h * 0.9
+        else
+            target = y - (span - h) / 2
+        const rawTop = Math.max(0, Math.min(Math.round(target), maxBand))
+        const rawBottom = Math.min(Math.max(contentHeight, span), rawTop + span)
+        bandTop = rawTop
+        bandBottom = rawBottom
+        let top = rawTop
+        let bottom = rawBottom
+        if (bandSnapper) {
+            const snapped = bandSnapper(top, bottom)
+            top = snapped.x
+            bottom = snapped.y
+        }
+        const nextH = Math.max(1, bottom - top)
+        if (top !== bandY || nextH !== bandHeight) {
+            bandY = top
+            bandHeight = nextH
+            bandChanged()
+            return true
+        }
+        return false
+    }
     function stopGlide() { glide.stop() }
     function bounded(y: real): real {
         return Math.max(0, Math.min(y, contentHeight - height))
@@ -41,7 +90,7 @@ Flickable {
             if (Math.abs(remaining) < 0.5)
                 page.scrollTo(goal)
             else
-                page.contentY += remaining * (1 - Math.exp(-frameTime / 0.042))
+                page.contentY += remaining * (1 - Math.exp(-Math.min(frameTime, 0.05) / 0.042))
         }
     }
     WheelHandler {

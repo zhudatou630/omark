@@ -61,7 +61,7 @@ FocusScope {
     function capture() {
         const view = editing ? editor.item : page
         if (view.contentY <= 0 && view.contentX <= 0) return {}
-        const top = editing ? 0 : body.y
+        const top = field.y
         const pos = field.positionAt(view.contentX + (editing ? field.leftPadding : 1), view.contentY - top + 36)
         const mark = backend.anchor(field.textDocument, pos)
         mark.offset = top + field.positionToRectangle(pos).y - view.contentY
@@ -77,7 +77,7 @@ FocusScope {
         const mapSource = mark.source && !editing && !sourceView
         let pos = backend.locate(mapSource ? null : field.textDocument, mark)
         if (mapSource) pos = backend.mapPosition(body.textDocument, pos, false)
-        view.scrollTo((editing ? 0 : body.y) + field.positionToRectangle(pos).y - mark.offset)
+        view.scrollTo(field.y + field.positionToRectangle(pos).y - mark.offset)
         revealColumn(pos)
     }
     function showFiles() {
@@ -135,11 +135,11 @@ FocusScope {
         Qt.inputMethod.commit()
         const view = editor.item
         anchorPosition = field.cursorPosition
-        anchorY = field.cursorRectangle.y - view.contentY
+        anchorY = field.y + field.cursorRectangle.y - view.contentY
         if (anchorY < 0 || anchorY > view.height - field.cursorRectangle.height
                 || field.cursorRectangle.x < view.contentX || field.cursorRectangle.x > view.contentX + view.width) {
-            anchorPosition = field.positionAt(view.contentX + field.leftPadding, view.contentY + view.height / 3)
-            anchorY = field.positionToRectangle(anchorPosition).y - view.contentY
+            anchorPosition = field.positionAt(view.contentX + field.leftPadding, view.contentY - field.y + view.height / 3)
+            anchorY = field.y + field.positionToRectangle(anchorPosition).y - view.contentY
         }
         backend.preparePreview()
     }
@@ -193,17 +193,17 @@ FocusScope {
     }
     function setWrap(wrap: bool) {
         const view = editing ? editor.item : page
-        const top = editing ? 0 : body.y
+        const top = field.y
         let pos = field.cursorPosition
         const caret = field.cursorRectangle
         if ((!editing && !search.matches.length) || caret.y + top < view.contentY || caret.y + top > view.contentY + view.height
                 || caret.x < view.contentX || caret.x > view.contentX + view.width)
             pos = field.positionAt(view.contentX + (editing ? field.leftPadding : 1), view.contentY - top + 36)
-        const offset = field.positionToRectangle(pos).y - view.contentY
+        const offset = top + field.positionToRectangle(pos).y - view.contentY
         returnY = -1
         wordWrap = wrap
         view.contentX = 0
-        view.scrollTo(field.positionToRectangle(pos).y - offset)
+        view.scrollTo(top + field.positionToRectangle(pos).y - offset)
         revealColumn(pos)
     }
     function toggleSource() {
@@ -630,7 +630,8 @@ FocusScope {
                 current = (current + delta + matches.length) % matches.length
                 const pos = matches[current]
                 win.field.select(pos, pos + query.text.length)
-                if (!win.editing) page.scrollTo(body.y + body.positionToRectangle(pos).y - page.height / 3)
+                if (win.editing) editor.item.ensureVisible(win.field.cursorRectangle)
+                else page.scrollTo(body.y + body.positionToRectangle(pos).y - page.height / 3)
                 win.revealColumn(pos)
             }
             TextField {
@@ -775,6 +776,11 @@ FocusScope {
             contentWidth: Math.max(width, body.contentWidth + 32)
             contentHeight: body.y + body.height + 50
             ScrollBar.horizontal: ScrollBar {}
+            bandSnapper: (top, bottom) => {
+                if (body.contentHeight <= 0) return Qt.point(top, bottom)
+                const s = backend.snapBand(body.textDocument, top - body.y, bottom - body.y)
+                return Qt.point(s.x + body.y, s.y + body.y)
+            }
 
             function jump(position: int) {
                 scrollTo(position === 0 ? 0 : body.y + body.positionToRectangle(position).y - 16)
@@ -810,12 +816,12 @@ FocusScope {
                     Rectangle { anchors.fill: parent; z: -1; color: win.surface; radius: theme.radius }
                 }
             }
-            // Keep a page above and below the visible text: Qt can omit partially visible blocks on jumps.
+            // Clipped buffer band managed by SmoothPage: prevents per-frame TextEdit rebuilds.
             Item {
                 id: band
                 width: page.contentWidth
-                height: page.height * 3
-                y: (Math.floor(page.contentY / Math.max(1, page.height)) - 1) * page.height
+                height: page.bandHeight
+                y: page.bandY
                 clip: true
                 Item {
                     id: sheet
@@ -866,6 +872,7 @@ FocusScope {
                 persistentSelection: search.visible
                 wrapMode: win.sourceView ? win.sourceWrap : TextEdit.Wrap
                 textFormat: TextEdit.RichText
+                renderType: TextEdit.NativeRendering
                 font.family: win.sourceView ? "monospace" : Qt.application.font.family
                 color: theme.foreground
                 selectionColor: theme.colors.selection
@@ -880,13 +887,13 @@ FocusScope {
                         list.forEach((item, i) => i < rows.count ? rows.set(i, item) : rows.append(item))
                     }
                 }
-                onContentHeightChanged: placeOverlays()
-                onWidthChanged: placeOverlays()
-                onYChanged: placeOverlays()
+                function syncOverlays() { if (!page.syncBand(true)) placeOverlays() }
+                onContentHeightChanged: syncOverlays()
+                onWidthChanged: syncOverlays()
+                onYChanged: syncOverlays()
                 Connections {
-                    target: band
-                    function onYChanged() { body.placeOverlays() }
-                    function onHeightChanged() { body.placeOverlays() }
+                    target: page
+                    function onBandChanged() { body.placeOverlays() }
                 }
                 property int copiedPosition: -1
                 Timer { id: copiedTimer; interval: 1200; onTriggered: body.copiedPosition = -1 }

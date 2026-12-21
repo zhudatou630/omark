@@ -71,6 +71,9 @@ public:
     Q_INVOKABLE void copyCode(QQuickTextDocument *target, int position) const;
     // Quote bars, code boxes and code headers between top and bottom, in the document's coordinates.
     Q_INVOKABLE QVariantMap overlays(QQuickTextDocument *target, qreal top, qreal bottom);
+    // Snaps [top, bottom] (in the TextEdit's coordinates) onto non-empty blocks so Qt's
+    // renderedRegion always covers the clip band and stops rebuilding on every scroll frame.
+    Q_INVOKABLE QPointF snapBand(QQuickTextDocument *target, qreal top, qreal bottom) const;
     Q_INVOKABLE void render(QQuickTextDocument *target, bool raw, QColor surface, QColor link, const QVariantMap &colors);
 
 signals:
