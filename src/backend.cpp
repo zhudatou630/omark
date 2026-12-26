@@ -334,14 +334,16 @@ QString Backend::editorText() const {
 }
 
 // Loads the file into a new, empty editor document.
-bool Backend::attachEditor(QQuickTextDocument *target, const QVariantMap &colors) {
+bool Backend::attachEditor(QQuickTextDocument *target, const QVariantMap &colors,
+                           bool live, QColor surface, QColor link) {
+    m_editorLive = live;
     const auto text = editorText();
     // Setting QTextDocument directly bypasses TextEdit's automatic large-text viewport flag.
     if (auto *item = qobject_cast<QQuickItem *>(target->parent()))
         item->setFlag(QQuickItem::ItemObservesViewport, text.size() > 10000);
     auto *doc = target->textDocument();
     // Highlighting as the text goes in lets Qt lay it out once, with the formats, and resize the item.
-    auto *editor = new SourceEdit(doc, colors, syntax());
+    auto *editor = new SourceEdit(doc, colors, syntax(), live && markdown(), surface, link);
     doc->setPlainText(text);
     if (draft(doc) != text) {
         delete editor;
@@ -358,8 +360,93 @@ bool Backend::attachEditor(QQuickTextDocument *target, const QVariantMap &colors
     return true;
 }
 
-void Backend::recolor(const QVariantMap &colors) {
-    if (m_editor) m_editor->setColors(colors);
+void Backend::recolor(const QVariantMap &colors, QColor surface, QColor link) {
+    if (m_editor) m_editor->setColors(colors, surface, link);
+}
+
+void Backend::setEditorLive(bool live) {
+    m_editorLive = live;
+    if (m_editor) m_editor->setLive(m_editorLive && markdown());
+}
+
+bool Backend::setEditorActiveBlock(int position) {
+    if (!m_editor) return false;
+    const QTextBlock block = m_editor->document()->findBlock(position);
+    return m_editor->setActiveBlock(block.isValid() ? block.blockNumber() : -1);
+}
+
+QVariantMap Backend::editorOverlays(QQuickTextDocument *target, qreal top, qreal bottom) const {
+    QVariantList quotes, codes;
+    if (!m_editor || !m_editor->live() || !markdown() || !target)
+        return {{"quotes", quotes}, {"codes", codes}};
+    auto *doc = target->textDocument();
+    auto *layout = doc ? doc->documentLayout() : nullptr;
+    if (!layout || doc->blockCount() == 0)
+        return {{"quotes", quotes}, {"codes", codes}};
+
+    const qreal queryTop = qMax(qreal(0), top - 40.0);
+    const qreal queryBottom = bottom + 40.0;
+    const int pos = layout->hitTest({1, queryTop}, Qt::FuzzyHit);
+    QTextBlock block = pos >= 0 ? doc->findBlock(pos) : doc->firstBlock();
+    if (block.isValid() && block.previous().isValid()
+        && layout->blockBoundingRect(block.previous()).bottom() > queryTop)
+        block = block.previous();
+
+    static const QRegularExpression quoteRe(R"(^ {0,3}>)");
+    bool inQuote = false;
+    qreal quoteTop = 0, quoteBottom = 0;
+    bool inCode = false;
+    qreal codeTopY = 0, codeBottomY = 0;
+
+    auto flushQuote = [&] {
+        if (inQuote) {
+            quotes.append(QVariantMap{{"y0", quoteTop}, {"y1", quoteBottom}});
+            inQuote = false;
+        }
+    };
+    auto flushCode = [&] {
+        if (inCode) {
+            codes.append(QVariantMap{{"y0", codeTopY}, {"y1", codeBottomY}});
+            inCode = false;
+        }
+    };
+
+    for (; block.isValid(); block = block.next()) {
+        const QRectF r = layout->blockBoundingRect(block);
+        if (r.top() >= queryBottom)
+            break;
+        if (r.bottom() <= queryTop)
+            continue;
+        const int prevState = block.previous().isValid() ? block.previous().userState() : 0;
+        const int curState = block.userState();
+        const bool isCode = curState > 0 || prevState > 0;
+        const bool isCodeOpen = prevState <= 0 && curState > 0;
+        const bool isQuote = !isCode && curState != -2 && prevState != -2 && quoteRe.match(block.text()).hasMatch();
+
+        if (isCode) {
+            flushQuote();
+            if (!inCode || isCodeOpen) {
+                flushCode();
+                inCode = true;
+                codeTopY = r.top();
+            }
+            codeBottomY = r.bottom();
+        } else {
+            flushCode();
+            if (isQuote) {
+                if (!inQuote) {
+                    inQuote = true;
+                    quoteTop = r.top();
+                }
+                quoteBottom = r.bottom();
+            } else {
+                flushQuote();
+            }
+        }
+    }
+    flushQuote();
+    flushCode();
+    return {{"quotes", quotes}, {"codes", codes}};
 }
 
 QString Backend::cursorLocation(int position) const {
@@ -405,6 +492,7 @@ void Backend::writeFile(const QString &path) {
     if (m_previewPath != m_file.path) emit previewChanged();
     if (m_editor) {
         m_editor->setLanguage(syntax()); // Save as may change the suffix.
+        m_editor->setLive(m_editorLive && markdown());
         m_editor->document()->setModified(false);
     }
     emit nameChanged();
@@ -433,7 +521,10 @@ void Backend::preparePreview() {
             : m_file.bytes.size() > SourceFile::normalBytes;
         if (large != m_large) {
             m_large = large;
-            m_editor->setLanguage(syntax());
+            if (m_editor) {
+                m_editor->setLanguage(syntax());
+                m_editor->setLive(m_editorLive && markdown());
+            }
         }
     }
     if (!markdown()) {

@@ -38,6 +38,10 @@ FocusScope {
 
     readonly property bool loaded: backend.name !== ""
     readonly property color surface: Qt.tint(theme.background, Qt.alpha(theme.foreground, 0.075))
+    readonly property color linkColor: (!theme.light && theme.colors.bright_blue) || theme.colors.blue
+    property bool editorLive: true
+    Component.onCompleted: editorLive = tabs.liveEdit
+    readonly property bool liveEditing: editing && backend.markdown && editorLive
     readonly property bool navigating: loaded && available && !editing && !search.visible && !outline.visible
     property bool raw: false
     readonly property bool sourceView: raw || !backend.markdown
@@ -45,7 +49,7 @@ FocusScope {
     readonly property bool canWrap: loaded && (editing || sourceView)
     readonly property int sourceWrap: !wordWrap ? TextEdit.NoWrap : backend.longLines ? TextEdit.WrapAnywhere : TextEdit.Wrap
     readonly property int zoom: tabs.zoom
-    readonly property real columnWidth: Math.min(width - Math.min(80, width * 0.1), Math.max(11, theme.textSize + 5 + zoom) * 45)
+    readonly property real columnWidth: Math.round(Math.min(width - Math.min(80, width * 0.1), Math.max(11, theme.textSize + 5 + zoom) * 45))
 
     function display(reset: bool) {
         const fraction = reset ? 0 : page.contentY / Math.max(1, page.contentHeight - page.height)
@@ -53,7 +57,7 @@ FocusScope {
         if (reset) page.contentX = 0
         if (sourceView && reset) body.reflow()
         stalePreviewTheme = false
-        backend.render(body.textDocument, raw, surface, (!theme.light && theme.colors.bright_blue) || theme.colors.blue, theme.colors)
+        backend.render(body.textDocument, raw, surface, linkColor, theme.colors)
         if (search.visible && !editing) search.refresh(search.current)
         page.scrollTo(fraction * (page.contentHeight - page.height))
     }
@@ -104,15 +108,22 @@ FocusScope {
         outline.close()
         page.scrollTo(page.contentY)
         if (!editor.active) {
+            editorLive = tabs.liveEdit
             editor.active = true
             staleEditorTheme = false
-            if (!backend.attachEditor(editor.item.field.textDocument, theme.colors)) {
+            if (!backend.attachEditor(editor.item.field.textDocument, theme.colors, editorLive, surface, linkColor)) {
                 editor.active = false
                 return
             }
-        } else if (staleEditorTheme) {
-            staleEditorTheme = false
-            backend.recolor(theme.colors)
+        } else {
+            if (staleEditorTheme) {
+                staleEditorTheme = false
+                editor.item.restyling = true
+                backend.recolor(theme.colors, surface, linkColor)
+                editor.item.restyling = false
+            }
+            if (editorLive !== tabs.liveEdit)
+                applyEditorLive(tabs.liveEdit)
         }
         let sourcePos = 0
         let offset = 24
@@ -162,7 +173,9 @@ FocusScope {
     }
     function applyTheme(later: bool) {
         if (editing) {
-            backend.recolor(theme.colors)
+            if (editor.item) editor.item.restyling = true
+            backend.recolor(theme.colors, surface, linkColor)
+            if (editor.item) editor.item.restyling = false
             stalePreviewTheme = loaded && !raw
         } else {
             staleEditorTheme = editor.active
@@ -174,6 +187,8 @@ FocusScope {
             staleTheme = false
             applyTheme(false)
         }
+        if (editing && editorLive !== tabs.liveEdit)
+            applyEditorLive(tabs.liveEdit)
         if (pendingError) {
             message.text = pendingError
             pendingError = ""
@@ -206,7 +221,38 @@ FocusScope {
         view.scrollTo(top + field.positionToRectangle(pos).y - offset)
         revealColumn(pos)
     }
+    function applyEditorLive(live: bool) {
+        if (!editor.active) {
+            editorLive = live
+            return
+        }
+        const view = editor.item
+        const f = view.field
+        const top = f.y
+        let pos = f.cursorPosition
+        const caret = f.cursorRectangle
+        if (caret.y + top < view.contentY || caret.y + top > view.contentY + view.height
+                || caret.x < view.contentX || caret.x > view.contentX + view.width)
+            pos = f.positionAt(view.contentX + f.leftPadding, view.contentY - top + 36)
+        const offset = top + f.positionToRectangle(pos).y - view.contentY
+        if (editing) returnY = -1 // A hidden editor keeps the caret to return to.
+        editorLive = live
+        view.restyling = true
+        backend.setEditorLive(live)
+        view.restyling = false
+        view.syncActiveBlock()
+        view.scrollTo(top + f.positionToRectangle(pos).y - offset)
+        view.syncBand(true)
+        view.scheduleOverlays()
+        if (editing) revealColumn(pos)
+    }
     function toggleSource() {
+        if (editing) {
+            if (!backend.markdown) return
+            tabs.liveEdit = !editorLive
+            applyEditorLive(tabs.liveEdit)
+            return
+        }
         page.contentX = 0
         returnY = -1
         raw = !raw
@@ -268,6 +314,7 @@ FocusScope {
             saved.stop()
             win.target = ""
             win.wordWrap = true
+            win.editorLive = tabs.liveEdit
             win.editing = false
             editor.active = false
             win.returnY = -1
@@ -376,7 +423,7 @@ FocusScope {
     Shortcut { sequence: "Ctrl+S"; enabled: win.available && win.loaded; onActivated: win.save(false) }
     Shortcut { sequence: "Ctrl+Shift+S"; enabled: win.available && win.loaded; onActivated: win.save(true) }
     Shortcut { sequence: "Ctrl+E"; enabled: win.available && win.loaded; onActivated: win.toggleEdit() }
-    Shortcut { sequence: "Ctrl+U"; enabled: backend.markdown && win.available && win.loaded && !win.editing; onActivated: win.toggleSource() }
+    Shortcut { sequence: "Ctrl+U"; enabled: backend.markdown && win.available && win.loaded; onActivated: win.toggleSource() }
     Shortcut { sequence: "Escape"; enabled: win.active && search.visible && !query.activeFocus; onActivated: search.close() }
     Shortcut {
         id: showHelp
@@ -478,6 +525,19 @@ FocusScope {
                 onClicked: win.toggleSource()
             }
             IconButton {
+                objectName: "sourceMode"
+                visible: win.editing && backend.markdown && !bar.compact
+                glyph: "\uf121"
+                checkable: true
+                checked: !win.editorLive
+                text: (win.editorLive ? qsTr("Plain source") : qsTr("Live preview")) + "  Ctrl+U"
+                focusPolicy: Qt.NoFocus
+                onClicked: {
+                    win.toggleSource()
+                    checked = Qt.binding(() => !win.editorLive)
+                }
+            }
+            IconButton {
                 visible: win.loaded && !bar.compact
                 glyph: "\uf002"
                 action: findAction
@@ -570,6 +630,17 @@ FocusScope {
                         OverflowItem { action: outlineAction; visible: bar.compact && !win.editing && backend.outline.length > 0 }
                         OverflowItem { action: findAction; visible: bar.compact && win.loaded }
                         OverflowItem { objectName: "moreWrap"; action: wrapAction; visible: bar.compact && win.canWrap }
+                        OverflowItem {
+                            objectName: "moreSourceMode"
+                            visible: bar.compact && win.editing && backend.markdown
+                            checkable: true
+                            checked: !win.editorLive
+                            text: (win.editorLive ? qsTr("Plain source") : qsTr("Live preview")) + "  Ctrl+U"
+                            onTriggered: {
+                                win.toggleSource()
+                                checked = Qt.binding(() => !win.editorLive)
+                            }
+                        }
                         OverflowItem { action: immersiveAction; visible: win.loaded && !win.editing }
                         OverflowItem { action: favoriteAction; visible: backend.path !== "" }
                         OverflowItem {
@@ -598,7 +669,7 @@ FocusScope {
             property bool stale: false
             Connections {
                 target: win.editing && search.visible ? win.field : null
-                function onTextChanged() { search.stale = true }
+                function onTextChanged() { if (!editor.item?.restyling) search.stale = true }
             }
 
             function show() {
@@ -672,6 +743,7 @@ FocusScope {
                 Keys.onEnterPressed: event => search.step(event.modifiers & Qt.ShiftModifier ? -1 : 1)
             }
             Label {
+                objectName: "searchCount"
                 visible: query.text.length > 0
                 text: search.stale ? "…" : (search.current + 1) + " / " + search.matches.length
                 color: search.matches.length ? theme.foreground : theme.colors.red
@@ -812,6 +884,7 @@ FocusScope {
                     wrapMode: TextEdit.Wrap
                     font.family: "monospace"
                     font.pixelSize: theme.textSize + 1
+                    font.hintingPreference: Font.PreferNoHinting
                     padding: 10
                     Rectangle { anchors.fill: parent; z: -1; color: win.surface; radius: theme.radius }
                 }
@@ -849,7 +922,7 @@ FocusScope {
                 id: body
                 parent: sheet
                 objectName: "body"
-                x: wrapMode === TextEdit.NoWrap ? 16 : Math.max(16, (page.width - width) / 2)
+                x: wrapMode === TextEdit.NoWrap ? 16 : Math.round(Math.max(16, (page.width - width) / 2))
                 y: metadata.visible ? metadata.y + metadata.height + 12 : 30
                 readonly property int textSize: Math.max(11, theme.textSize + (win.sourceView ? 3 : 5) + win.zoom)
                 readonly property real columnWidth: win.columnWidth
@@ -874,6 +947,7 @@ FocusScope {
                 textFormat: TextEdit.RichText
                 renderType: TextEdit.NativeRendering
                 font.family: win.sourceView ? "monospace" : Qt.application.font.family
+                font.hintingPreference: Font.PreferNoHinting
                 color: theme.foreground
                 selectionColor: theme.colors.selection
                 selectedTextColor: theme.foreground
@@ -1015,6 +1089,8 @@ FocusScope {
                 columnWidth: win.columnWidth
                 searching: search.visible
                 sourceWrap: win.sourceWrap
+                live: backend.markdown && win.editorLive
+                surface: win.surface
             }
         }
         Timer { id: saved; interval: 1200 }
@@ -1225,6 +1301,7 @@ FocusScope {
             ]]]),
             ...(!win.editing ? [] : [[qsTr("Editing"), [
                 ["Ctrl+E", qsTr("Read")],
+                ...(backend.markdown ? [["Ctrl+U", qsTr("Live preview") + " / " + qsTr("Plain source")]] : []),
                 ["Ctrl+Z / Ctrl+Shift+Z", qsTr("Undo / redo")],
                 ...(backend.markdown ? [["Ctrl+B / I / K / `", qsTr("Bold, italic, link, code")]] : []),
                 [findAction.keys, findAction.label],

@@ -2072,6 +2072,274 @@ private slots:
         QCOMPARE(saved.readAll(), QByteArray("# c.md\nz"));
         QVERIFY2(s.warnings.isEmpty(), qPrintable(s.warnings.join('\n')));
     }
+
+    void livePreviewEditorInteractions() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+        const auto path = s.dir.filePath("live.md");
+        const QByteArray md =
+            "# Title match\n\n"
+            "Alpha **targetword** and match here\n\n"
+            "> Quoted match line\n\n"
+            "```cpp\n"
+            "int match = 1;\n"
+            "```\n";
+        QVERIFY(write(path, md));
+        backendOf(window)->openPath(path);
+        QTRY_COMPARE(backendOf(window)->path(), path);
+
+        // Enter edit mode (Live Preview is enabled by default).
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(find(window, "editor") && find(window, "editor")->hasActiveFocus());
+        auto *tab = current(window);
+        auto *editor = find(window, "editor");
+        auto *sourceMode = find(window, "sourceMode");
+        auto *doc = editor->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        QVERIFY(tab->property("liveEditing").toBool());
+        QVERIFY(sourceMode && sourceMode->isVisible() && !sourceMode->property("checked").toBool());
+
+        // Live overlays (quote bar and code box) appear in edit mode.
+        QTRY_VERIFY(find(window, "editorQuoteBar") && find(window, "editorQuoteBar")->isVisible());
+        QTRY_VERIFY(find(window, "editorCodeBox") && find(window, "editorCodeBox")->isVisible());
+        QVERIFY(find(window, "editorQuoteBar")->height() > 0);
+        QVERIFY(find(window, "editorCodeBox")->height() > 0);
+
+        // Cross-line search in Live Preview must not mark search stale when active block changes.
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        auto *query = find(window, "query");
+        auto *countLabel = find(window, "searchCount");
+        QTRY_VERIFY(query && query->hasActiveFocus() && countLabel);
+        for (const char c : {'m', 'a', 't', 'c', 'h'})
+            QTest::keyClick(window, c);
+        QTRY_COMPARE(countLabel->property("text").toString(), QString("1 / 4"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(editor->property("selectedText").toString(), QString("match"));
+        QCOMPARE(countLabel->property("text").toString(), QString("2 / 4"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(editor->property("selectedText").toString(), QString("match"));
+        QCOMPARE(countLabel->property("text").toString(), QString("3 / 4"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!query->isVisible());
+        QTRY_VERIFY(editor->hasActiveFocus());
+
+        // Double-clicking a word on a folded line selects the exact word before unfolding.
+        QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
+        const int wordPos = doc->toPlainText().indexOf("targetword");
+        QVERIFY(wordPos > 0);
+        // Line 2 is inactive so '**' is folded.
+        auto isFolded = [&](int line, int col) {
+            for (const auto &r : doc->findBlockByNumber(line).layout()->formats())
+                if (col >= r.start && col < r.start + r.length)
+                    return r.format.foreground().color() == Qt::transparent;
+            return false;
+        };
+        QTRY_VERIFY(isFolded(2, 6));
+        QRectF wordRect;
+        QVERIFY(QMetaObject::invokeMethod(editor, "positionToRectangle", Q_RETURN_ARG(QRectF, wordRect),
+                                          Q_ARG(int, wordPos + 4)));
+        const QPoint clickPt = editor->mapToScene(wordRect.center()).toPoint();
+        QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, clickPt);
+        QCOMPARE(editor->property("selectedText").toString(), QString("targetword"));
+        // After mouseDoubleClickInterval, the line unfolds while keeping the selection intact.
+        QTRY_VERIFY_WITH_TIMEOUT(!isFolded(2, 6), QGuiApplication::styleHints()->mouseDoubleClickInterval() + 500);
+        QCOMPARE(editor->property("selectedText").toString(), QString("targetword"));
+
+        // Ctrl+U toggles Live Preview <-> Plain source in edit mode.
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_VERIFY(!tab->property("liveEditing").toBool());
+        QVERIFY(sourceMode->property("checked").toBool());
+        QCOMPARE(editor->property("font").value<QFont>().family(), QString("monospace"));
+        QTRY_VERIFY(!find(window, "editorQuoteBar") && !find(window, "editorCodeBox"));
+
+        // Clicking sourceMode button toggles back to Live Preview, and Ctrl+U keeps checked in sync.
+        clickItem(window, sourceMode);
+        QTRY_VERIFY(tab->property("liveEditing").toBool());
+        QVERIFY(!sourceMode->property("checked").toBool());
+        QTRY_VERIFY(find(window, "editorQuoteBar") && find(window, "editorCodeBox"));
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_VERIFY(!tab->property("liveEditing").toBool());
+        QVERIFY(sourceMode->property("checked").toBool());
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_VERIFY(tab->property("liveEditing").toBool());
+        QVERIFY(!sourceMode->property("checked").toBool());
+
+        // Document text remains unmodified throughout all live preview interactions.
+        QVERIFY(!backendOf(window)->modified());
+        QCOMPARE(backendOf(window)->editorText().toUtf8(), md);
+        QVERIFY2(s.warnings.isEmpty(), qPrintable(s.warnings.join('\n')));
+    }
+
+    void livePreviewRegressions() {
+        Session s;
+        QVERIFY(s.show());
+        auto *window = s.window;
+
+        // H1: 500-section Markdown round-trip Ctrl+U keeps TextArea.contentHeight in sync with QTextDocument.
+        const auto longPath = s.dir.filePath("long500.md");
+        QByteArray longMd;
+        for (int i = 0; i < 500; ++i)
+            longMd += "# Section " + QByteArray::number(i) + "\n\nBody **bold** text line " + QByteArray::number(i) + ".\n\n";
+        QVERIFY(write(longPath, longMd));
+        backendOf(window)->openPath(longPath);
+        QTRY_COMPARE(backendOf(window)->path(), longPath);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(find(window, "editor") && find(window, "editor")->hasActiveFocus());
+        auto *editPage = find(window, "editPage");
+        auto *editor = find(window, "editor");
+        auto *doc = editor->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+
+        const qreal liveHeight = editor->property("contentHeight").toReal();
+        QVERIFY2(qAbs(liveHeight - doc->size().height()) < 2.0,
+                 qPrintable(QString("live=%1 doc=%2").arg(liveHeight).arg(doc->size().height())));
+        // Move cursor to middle and round-trip Ctrl+U (Live -> Plain -> Live).
+        QTest::keyClick(window, Qt::Key_End, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_VERIFY(!current(window)->property("liveEditing").toBool());
+        const qreal plainHeight = editor->property("contentHeight").toReal();
+        QVERIFY2(qAbs(plainHeight - doc->size().height()) < 2.0,
+                 qPrintable(QString("plain=%1 doc=%2").arg(plainHeight).arg(doc->size().height())));
+        QVERIFY(qAbs(liveHeight - plainHeight) > 500.0);
+        const QRectF plainCaret = editor->property("cursorRectangle").toRectF();
+        const qreal plainY = editPage->property("contentY").toReal();
+        QVERIFY(editor->y() + plainCaret.top() >= plainY - 1.0
+                && editor->y() + plainCaret.bottom() <= plainY + editPage->height() + 1.0);
+
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_VERIFY(current(window)->property("liveEditing").toBool());
+        const qreal backLiveHeight = editor->property("contentHeight").toReal();
+        QVERIFY2(qAbs(backLiveHeight - doc->size().height()) < 2.0,
+                 qPrintable(QString("backLive=%1 doc=%2").arg(backLiveHeight).arg(doc->size().height())));
+        QVERIFY(qAbs(backLiveHeight - liveHeight) < 2.0);
+        const QRectF liveCaret = editor->property("cursorRectangle").toRectF();
+        const qreal liveY = editPage->property("contentY").toReal();
+        QVERIFY(editor->y() + liveCaret.top() >= liveY - 1.0
+                && editor->y() + liveCaret.bottom() <= liveY + editPage->height() + 1.0);
+
+        // M3: Dual Markdown tabs + Ctrl+U does not desync background tab; switching back syncs font,
+        // highlighting, and viewport anchor.
+        const auto tabBPath = s.dir.filePath("tabB.md");
+        QByteArray tabBMd;
+        for (int i = 0; i < 120; ++i)
+            tabBMd += "## Heading " + QByteArray::number(i) + "\n\nParagraph **word** " + QByteArray::number(i) + "\n\n";
+        QVERIFY(write(tabBPath, tabBMd));
+        QVERIFY(QMetaObject::invokeMethod(window, "openPath", Q_ARG(QString, tabBPath)));
+        QTRY_COMPARE(backendOf(window)->path(), tabBPath);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(find(window, "editor") && find(window, "editor")->hasActiveFocus());
+        auto *tabB = current(window);
+        auto *tabBPage = find(window, "editPage");
+        auto *tabBEditor = find(window, "editor");
+        auto *tabBDoc = tabBEditor->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        tabBPage->setProperty("contentY", 1200.0);
+        auto topBlockOf = [](QQuickItem *view, QQuickItem *field, QTextDocument *d) {
+            int pos = -1;
+            const qreal y = view->property("contentY").toReal() - field->y() + 36.0;
+            QMetaObject::invokeMethod(field, "positionAt", Q_RETURN_ARG(int, pos),
+                                      Q_ARG(double, field->property("leftPadding").toReal()), Q_ARG(double, y));
+            return d->findBlock(pos).blockNumber();
+        };
+        const int anchorBlock = topBlockOf(tabBPage, tabBEditor, tabBDoc);
+        QVERIFY(anchorBlock > 5);
+
+        // Switch to tab A, toggle Ctrl+U -> background tab B must keep its own editorLive until resumed.
+        QTest::keyClick(window, Qt::Key_1, Qt::ControlModifier);
+        QTRY_COMPARE(backendOf(window)->path(), longPath);
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_VERIFY(!current(window)->property("liveEditing").toBool());
+        QVERIFY(tabB->property("editorLive").toBool());
+
+        // Switch back to tab B -> resume() syncs editorLive, font, height, and restores viewport anchor.
+        QTest::keyClick(window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_COMPARE(current(window), tabB);
+        QTRY_VERIFY(!tabB->property("editorLive").toBool());
+        QCOMPARE(tabBEditor->property("font").value<QFont>().family(), QString("monospace"));
+        QVERIFY(qAbs(tabBEditor->property("contentHeight").toReal() - tabBDoc->size().height()) < 2.0);
+        QVERIFY2(qAbs(topBlockOf(tabBPage, tabBEditor, tabBDoc) - anchorBlock) <= 2,
+                 qPrintable(QString("got=%1 expected=%2").arg(topBlockOf(tabBPage, tabBEditor, tabBDoc)).arg(anchorBlock)));
+
+        // Toggle back to Live before M2 and compact menu checks.
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_VERIFY(tabB->property("liveEditing").toBool());
+
+        // M3: a tab left in reading mode returns to its caret after another tab switched the edit mode.
+        const int caret = int(tabBDoc->toPlainText().indexOf("Paragraph **word** 60"));
+        QVERIFY(caret > 0);
+        tabBEditor->setProperty("cursorPosition", caret);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(!tabB->property("editing").toBool());
+        QTest::keyClick(window, Qt::Key_1, Qt::ControlModifier);
+        QTRY_COMPARE(backendOf(window)->path(), longPath);
+        const bool wasLive = current(window)->property("liveEditing").toBool();
+        QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_COMPARE(current(window)->property("liveEditing").toBool(), !wasLive);
+        QTest::keyClick(window, Qt::Key_2, Qt::ControlModifier);
+        QTRY_COMPARE(current(window), tabB);
+        QVERIFY(tabB->property("editorLive").toBool() == wasLive);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(tabB->property("editing").toBool());
+        QVERIFY(tabB->property("editorLive").toBool() != wasLive);
+        QCOMPARE(tabBEditor->property("cursorPosition").toInt(), caret);
+        if (!tabB->property("editorLive").toBool())
+            QTest::keyClick(window, Qt::Key_U, Qt::ControlModifier);
+        QTRY_VERIFY(tabB->property("liveEditing").toBool());
+
+        // M2: NoWrap + narrow window + mouse click expanding a long link keeps cursor horizontally in view.
+        const auto widePath = s.dir.filePath("nowrap.md");
+        const QByteArray wideMd =
+            "# Top\n\n"
+            "[short](https://example.org/very/long/path/" + QByteArray("segment/").repeated(16) + "end) tailword\n";
+        QVERIFY(write(widePath, wideMd));
+        QVERIFY(QMetaObject::invokeMethod(window, "openPath", Q_ARG(QString, widePath)));
+        QTRY_COMPARE(backendOf(window)->path(), widePath);
+        window->resize(420, 460);
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(find(window, "editor") && find(window, "editor")->hasActiveFocus());
+        auto *widePage = find(window, "editPage");
+        auto *wideEditor = find(window, "editor");
+        auto *wideDoc = wideEditor->property("textDocument").value<QQuickTextDocument *>()->textDocument();
+        QTest::keyClick(window, Qt::Key_Z, Qt::AltModifier); // Switch to NoWrap
+        QTRY_COMPARE(wideEditor->property("wrapMode").toInt(), int(QTextOption::NoWrap));
+        QTest::keyClick(window, Qt::Key_Home, Qt::ControlModifier);
+        const int tailPos = wideDoc->toPlainText().indexOf("tailword");
+        QVERIFY(tailPos > 0);
+        QRectF foldedRect;
+        QVERIFY(QMetaObject::invokeMethod(wideEditor, "positionToRectangle", Q_RETURN_ARG(QRectF, foldedRect),
+                                          Q_ARG(int, tailPos + 2)));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, wideEditor->mapToScene(foldedRect.center()).toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(widePage->property("contentX").toReal() > 100.0,
+                                 QGuiApplication::styleHints()->mouseDoubleClickInterval() + 600);
+        const QRectF expandedCaret = wideEditor->property("cursorRectangle").toRectF();
+        const qreal viewX = widePage->property("contentX").toReal();
+        QVERIFY2(expandedCaret.x() >= viewX && expandedCaret.x() + expandedCaret.width() <= viewX + widePage->width() + 2.0,
+                 qPrintable(QString("caretX=%1 viewX=%2 width=%3").arg(expandedCaret.x()).arg(viewX).arg(widePage->width())));
+
+        // Compact window overflow menu (moreSourceMode) toggles Live <-> Plain cleanly.
+        window->resize(340, 360);
+        auto *sourceBtn = find(window, "sourceMode");
+        QTRY_VERIFY(sourceBtn && !sourceBtn->isVisible());
+        auto *more = find(window, "more");
+        QVERIFY(more && more->isVisible());
+        // The toolbar lays out a frame after the window shrinks.
+        QTRY_VERIFY(more->mapToScene(more->boundingRect().center()).x() < window->width());
+        clickItem(window, more);
+        auto *menu = more->property("menu").value<QObject *>();
+        QVERIFY(menu);
+        QTRY_VERIFY(menu->property("opened").toBool());
+        auto *moreSource = menu->findChild<QObject *>("moreSourceMode");
+        QVERIFY(moreSource && !moreSource->property("checked").toBool());
+        QVERIFY(QMetaObject::invokeMethod(moreSource, "click"));
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QTRY_VERIFY(!current(window)->property("liveEditing").toBool());
+        clickItem(window, more);
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QVERIFY(moreSource->property("checked").toBool());
+        QVERIFY(QMetaObject::invokeMethod(moreSource, "click"));
+        QTRY_VERIFY(!menu->property("visible").toBool());
+        QTRY_VERIFY(current(window)->property("liveEditing").toBool());
+
+        QVERIFY2(s.warnings.isEmpty(), qPrintable(s.warnings.join('\n')));
+    }
 };
 
 QTEST_MAIN(OmarkTests)

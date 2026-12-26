@@ -22,6 +22,7 @@ ApplicationWindow {
     readonly property int index: pages.indexOf(current)
     readonly property bool available: current && current.available
     property int zoom: 0
+    property bool liveEdit: true
 
     Component { id: document; DocumentPage {} }
     Component.onCompleted: addPage()

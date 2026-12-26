@@ -79,5 +79,7 @@
   "Home": "首页",
   "Quit": "退出",
   "Word wrap": "自动换行",
-  "View source": "查看源码"
+  "View source": "查看源码",
+  "Plain source": "纯源码",
+  "Live preview": "实时预览"
 }

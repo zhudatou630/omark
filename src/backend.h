@@ -57,8 +57,12 @@ public:
     Q_INVOKABLE void newFile();
     Q_INVOKABLE void save(bool saveAs);
     Q_INVOKABLE QString editorText() const;
-    Q_INVOKABLE bool attachEditor(QQuickTextDocument *target, const QVariantMap &colors);
-    Q_INVOKABLE void recolor(const QVariantMap &colors);
+    Q_INVOKABLE bool attachEditor(QQuickTextDocument *target, const QVariantMap &colors,
+                                  bool live = false, QColor surface = {}, QColor link = {});
+    Q_INVOKABLE void recolor(const QVariantMap &colors, QColor surface = {}, QColor link = {});
+    Q_INVOKABLE void setEditorLive(bool live);
+    Q_INVOKABLE bool setEditorActiveBlock(int position);
+    Q_INVOKABLE QVariantMap editorOverlays(QQuickTextDocument *target, qreal top, qreal bottom) const;
     Q_INVOKABLE QString cursorLocation(int position) const;
     Q_INVOKABLE QPoint editKey(int position, int start, int end, int key, int modifiers);
     Q_INVOKABLE int mapPosition(QQuickTextDocument *body, int pos, bool toSource);
@@ -122,6 +126,7 @@ private:
     bool m_picking = false;
     QString m_previewPath;
     QPointer<SourceEdit> m_editor;
+    bool m_editorLive = false;
     MarkdownAssets m_assets;
     QList<QImage> m_previews;
     QHash<QString, int> m_anchors;

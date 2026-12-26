@@ -62,7 +62,7 @@ JSON、JSONC、YAML、TOML、INI、CONF 和常见源码在阅读、编辑时提�
 | `Ctrl+F` | 文内搜索 |
 | `Ctrl+B` | Markdown：阅读时打开大纲，编辑时切换粗体 |
 | `Ctrl+E` | 切换阅读与编辑 |
-| `Ctrl+U` | Markdown 阅读时切换只读源码与排版预览 |
+| `Ctrl+U` | Markdown：阅读时切换只读源码与排版预览，编辑时切换实时预览与纯源码 |
 | `Alt+Z` | 切换自动换行（纯文本、Markdown 源码和编辑模式）。打开新文件时默认开启，不改变文件内容 |
 | `Ctrl+S` / `Ctrl+Shift+S` | 保存 / 另存为 |
 | `Ctrl+Shift+L` | 循环切换跟随系统、浅色、深色 |
